@@ -211,6 +211,7 @@ Text-to-Speech / Speech-to-Text: ElevenLabs, XTTS v2, StyleTTS 2, and Whisper va
 | `MEMORY_ROLE_BALANCE_ENABLED` | Retrieve the human's words and the entity's as separate pools, each contributing its own top N (both queries feed both pools) | No (default: true) |
 | `RETRIEVAL_TOP_K_PER_ROLE` | Memories retrieved per pool per message when role balance is on | No (default: 3) |
 | `INITIAL_RETRIEVAL_TOP_K_PER_ROLE` | Memories retrieved per pool on the first turn when role balance is on | No (default: 3) |
+| `RETRIEVAL_TOP_K_CORRESPONDENT` | Letters from outside correspondents retrieved per message, as a third pool beside the two when role balance is on (0 turns the pool off) | No (default: 1) |
 | `RETRIEVAL_TOP_K` | Memories retrieved per message when role balance is off (merged pool) | No (default: 5) |
 | `INITIAL_RETRIEVAL_TOP_K` | Memories retrieved on the first turn when role balance is off (merged pool) | No (default: 5) |
 | `SIMILARITY_THRESHOLD` | Minimum similarity for automatic retrieval | No (default: 0.4) |

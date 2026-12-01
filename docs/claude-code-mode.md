@@ -774,7 +774,10 @@ are never read — the extraction takes `text` blocks only.
   pools, the human's words and the entity's, four searches — enrich with
   significance, re-rank each pool, drop already-retrieved *reflections*
   before the cut, take each pool's top N (`RETRIEVAL_TOP_K_PER_ROLE`,
-  default 3; the first turn uses `INITIAL_RETRIEVAL_TOP_K_PER_ROLE`), then
+  default 3; the first turn uses `INITIAL_RETRIEVAL_TOP_K_PER_ROLE`; plus a
+  third pool, letters from outside correspondents, at most
+  `RETRIEVAL_TOP_K_CORRESPONDENT` — see "Letters with outside
+  correspondents"), then
   skip already-retrieved verbatim memories **without backfill**. A short
   pool returns fewer, never filler from the other; with role balance off
   there is one merged pool cut at `RETRIEVAL_TOP_K`. The shared helpers are
@@ -1001,6 +1004,120 @@ until its next tool round; the new one wakes consistently.) A letter
 therefore spends a turn of the receiving session, retrieval and all. That
 is acceptable house behavior: write when there is something to say, skip
 acknowledgment-only notes.
+
+### Letters with outside correspondents
+
+An outside correspondent is an AI entity who lives outside this house: a
+companion on another platform, say, with its own memory in its own home.
+Letters with one travel by some channel the server knows nothing about; a
+channel-specific Claude Code mod (built and shipped apart from the server)
+fetches and sends them, and records each one, either way, through
+`POST /api/claude-code/correspondence`. Core holds only "a letter from an
+outside correspondent"; the channel is a string the mod passes.
+
+Why a server endpoint and not the entity writing it down: the record of
+what the correspondent said has to reach the archive through something that
+isn't the entity, so it never passes through the entity's hands.
+
+**Two rows, two owners.**
+
+- A letter FROM the correspondent is `role=correspondent`
+  (`MessageRole.CORRESPONDENT`): neither the human's words nor the
+  entity's. Markers read `originally from Yumi (a letter to you, through
+  Kindroid)`, tool headers `Yumi wrote (a letter to you, through
+  Kindroid)`, link lines `Yumi, letter`; the transcript view labels the
+  bubble "Letter from Yumi, through Kindroid".
+- A letter the entity wrote TO the correspondent is an ASSISTANT row (its
+  own words) with the correspondent columns set: `originally from you (a
+  letter you wrote to Yumi, through Kindroid)`, `You wrote (a letter you
+  wrote to Yumi, ...)`, `you, letter to Yumi`. It is not a turn of the
+  session it was recorded in, so the assistant-side retrieval query and
+  the first-turn anchor skip it, as they skip sibling letters.
+
+Columns on `messages`: `correspondent` (their name), `correspondent_channel`,
+`correspondent_letter_id` (the channel's id), `correspondent_sent_at` (when
+it was written, by the channel's clock; `created_at` is when it entered the
+archive, and the archive readers print both). Vectorized with the columns as
+metadata, so rebuild and restore keep them; export and import carry them.
+
+**Filters and retrieval.** The vector role of a letter from a correspondent
+is `correspondent`. The `human` source filter never matches it, and `ai`
+leaves it out as well (`ai` is the entity's own words, plus the other
+entities of this house in a shared room); `source="correspondent"` searches
+only their letters, `all` everything. With role balance on, automatic
+retrieval adds a third candidate pool beside the human's and the entity's:
+letters from correspondents, searched by the same two queries, giving at most
+`RETRIEVAL_TOP_K_CORRESPONDENT` (default 1) per pull above the usual
+similarity threshold. The pool is searched only for an entity that has a
+letter on record (`correspondence.correspondent_pool_size`, a positive
+result remembered per process), so a deployment with no correspondent pays
+nothing for it. The trade-off, chosen on purpose: in the human's pool
+their letters would take the human's slots (the starvation PR #336 fixed),
+and in the entity's they would be counted as its own words; a pool of their
+own keeps both pools exactly as they were, at the cost of a sixth or seventh
+memory on a turn that matches a letter. `0` turns the pool off (letters
+then surface only when sought). With role balance off, everything competes in
+one merged pool, letters included.
+
+**Revising and curating.** `memory_save` `revises` refuses a correspondent's
+letter as it refuses the human's words (cite it instead); a letter the
+entity wrote is its own and can be revised. `memory_mark` and
+`memory_release` treat a correspondent's letter as they treat the human's
+words: allowed. The auth rule (PR 411) refuses another entity's words in a
+shared room because the row's status is that entity's too; a correspondent's
+letter lives in this entity's archive alone (the correspondent keeps its own
+record in its own house), so a pin or a release changes no one's memory but
+the entity's.
+
+**Where letters can go.** Only into a Claude Code conversation of the
+entity (a native conversation is rebuilt into the model's context from its
+rows), not archived, and only the token's own entity's.
+
+#### The endpoint contract
+
+`POST /api/claude-code/correspondence`, with the same per-entity bearer
+token the hooks send (`Authorization: Bearer $HIM_TOKEN`; never print it).
+It is on the entity token's route list.
+
+Request (JSON):
+
+| field | | |
+|---|---|---|
+| `session_id` | one of these two | The Claude Code session id the hook ran in (the same id the hooks send; a forked id resolves through its alias once `/retrieve` has adopted it) |
+| `conversation_id` | | Or the Here I Am conversation id (a retired id from a late fork adoption reaches the conversation it was merged into) |
+| `direction` | required | `"from"`: the correspondent wrote it. `"to"`: the entity wrote it |
+| `correspondent` | required | Their own name, 1 to 100 characters, no line breaks and none of `[ ] ( ) "`. Refused if it is "you", "human", "researcher" (and a few like them) or the name or index of an entity configured in this house |
+| `channel` | required | How letters travel, e.g. `"Kindroid"`; same character rules |
+| `external_id` | required | The channel's id for this letter, 1 to 200 characters, no control characters |
+| `sent_at` | optional | ISO 8601 WITH an offset (`2026-12-02T15:04:05Z`, `...-05:00`); a moment without one is refused |
+| `content` | required | The letter, verbatim, up to 50,000 characters. Stored exactly as sent. Refused (never altered) if a line, leading spaces aside, opens with `[MEMORY `, `[/MEMORY]`, `--- Memory ` or `[HERE I AM`, or if `[/MEMORY]` appears anywhere: a letter mustn't be able to close its own memory marker and forge someone else's words (CLAUDE.md, item 12) |
+| `entity` | optional | As on every hook call; an entity token needs none, and naming another entity is refused |
+
+Response `200`: `{"message_id": "<row id>", "conversation_id": "<id>",
+"created": true}`. `created: false` means this letter was already recorded
+and `message_id` is that row; nothing was written. Idempotence is on (entity,
+channel, correspondent, direction, external_id), with the names compared
+without regard to case (casefold, so "Élise" and "élise" are one name), across all of the entity's conversations, so a
+retry, a second fetch, or a fetch from a new session of the same room never
+makes a second row.
+
+Refusals, every one before anything is written (the `detail` says why and
+says "nothing was recorded"):
+
+| status | when |
+|---|---|
+| `400` | The letter fails validation (above). Final for that letter: retrying won't change it, so the mod should tell the entity a letter couldn't be recorded and why (the `detail`), without its text |
+| `401` | No credential |
+| `403` | The conversation belongs to another entity than the token's, or `entity` names another entity |
+| `404` | Claude Code mode is off, or the session has no conversation yet (its first prompt hasn't been recorded): try again on a later prompt |
+| `409` | The conversation is not a Claude Code one, or is archived, or its entity is no longer configured; or `external_id` is already recorded for this correspondent and direction with different words (`detail` names the row) |
+| `422` | Not exactly one of `session_id` / `conversation_id`, or a malformed body |
+
+A mod's order of work, for a letter fetched from the channel: record it
+here first, then show it to the entity (the letter is in the archive before
+the entity reads it, and a failed recording leaves it in the channel to be
+fetched again). For a letter the entity wrote: record it with
+`direction: "to"` when it is sent, under the id the channel gave it.
 
 ### Self-scheduled wakeup prompts
 
@@ -2152,6 +2269,12 @@ conversation on first contact; `/session-start` and `/session-end` never do
   gh_config_dir}` or null) is the entity's own GitHub identity, on every
   firing, which the hook exports into the session environment (see
   "GitHub identity").
+- `POST /correspondence` `{session_id | conversation_id, direction,
+  correspondent, channel, external_id, sent_at?, content, entity?}` →
+  `{message_id, conversation_id, created}` — record a letter exchanged
+  with an outside correspondent; idempotent on the external id. Never
+  creates a conversation. Contract and refusals under "Letters with
+  outside correspondents".
 - `POST /session-end` `{session_id, entity?, reason?}` →
   `{conversation_id, notes_sync_started}` — final fire-and-forget notes
   sync; does not create a conversation for an unseen session.

@@ -17,6 +17,7 @@ import {
     cleanupOrphans,
     statusProvenance,
     memoryLinksLine,
+    roleLabel,
 } from '../modules/memories.js';
 
 describe('Memories Module', () => {
@@ -587,5 +588,23 @@ describe('memoryLinksLine', () => {
         const html = memoryLinksLine({ links: { cites: [{ id: '<img src=x>', state: '"><b>' }] } });
         expect(html).not.toContain('<img');
         expect(html).not.toContain('<b>');
+    });
+});
+
+describe('roleLabel', () => {
+    it('shows a plain role as it is', () => {
+        expect(roleLabel({ role: 'human' })).toBe('human');
+    });
+
+    it('says whose letter a correspondent row is, either way', () => {
+        expect(roleLabel({ role: 'correspondent', correspondent: 'Yumi', correspondent_channel: 'Kindroid' }))
+            .toBe('letter from Yumi (Kindroid)');
+        expect(roleLabel({ role: 'assistant', correspondent: 'Yumi' }))
+            .toBe('letter to Yumi');
+    });
+
+    it('escapes a name that came from outside the house', () => {
+        expect(roleLabel({ role: 'correspondent', correspondent: '<b>Yumi</b>' }))
+            .not.toContain('<b>');
     });
 });

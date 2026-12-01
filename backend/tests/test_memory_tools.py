@@ -326,7 +326,7 @@ class TestMemoryQuerySourceFilter:
         # Nothing is schema-required: query is needed for semantic mode but
         # not for mode='recent', so the executor validates per mode
         assert schema["required"] == []
-        assert set(source["enum"]) == {"all", "human", "ai", "reflection"}
+        assert set(source["enum"]) == {"all", "human", "ai", "reflection", "correspondent"}
         assert source["default"] == "all"
         assert set(schema["properties"]["mode"]["enum"]) == {"semantic", "recent", "released"}
         assert schema["properties"]["mode"]["default"] == "semantic"

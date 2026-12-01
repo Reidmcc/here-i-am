@@ -72,6 +72,19 @@ async def _migrate_messages_role_enum(conn):
 
     needs_migration = (has_check and not has_new_roles) or role_too_narrow
 
+    if has_check and has_new_roles and 'correspondent' not in table_sql.lower():
+        # A role CHECK constraint that predates the correspondent role would
+        # refuse every letter from an outside correspondent. SQLAlchemy 2
+        # creates no such constraint, and the recreation below (which runs
+        # when the constraint lacks tool_use) removes it, so this should
+        # never print; it is said rather than fixed because recreating the
+        # table here would drop the columns added after it was written.
+        print(
+            "WARNING: messages.role has a CHECK constraint without "
+            "'correspondent'; letters from outside correspondents will fail "
+            "to record until it is removed."
+        )
+
     if needs_migration:
         reason = "CHECK constraint" if (has_check and not has_new_roles) else "VARCHAR too narrow"
         print(f"Migrating: Updating messages table for tool_use/tool_result/reflection support (reason: {reason})...")
@@ -204,6 +217,26 @@ async def run_migrations(conn):
             "ALTER TABLE messages ADD COLUMN sibling_session VARCHAR(200)"
         ))
         print("  ✓ Added sibling_session column for inter-session message provenance")
+
+    if 'correspondent' not in columns:
+        print("Migrating: Adding correspondent letter columns to messages table...")
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN correspondent VARCHAR(100)"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN correspondent_channel VARCHAR(100)"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN correspondent_letter_id VARCHAR(200)"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN correspondent_sent_at DATETIME"
+        ))
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_messages_correspondent_letter_id "
+            "ON messages(correspondent_letter_id)"
+        ))
+        print("  ✓ Added correspondent columns for letters with outside correspondents")
 
     if 'model' not in columns:
         print("Migrating: Adding 'model' column to messages table...")

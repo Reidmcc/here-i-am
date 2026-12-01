@@ -175,6 +175,11 @@ class MessageResponse(BaseModel):
     # For Claude Code conversations: the sibling session that sent this
     # message, when it records an inter-session delivery
     sibling_session: Optional[str] = None
+    # A letter exchanged with an outside correspondent (role "correspondent"
+    # for theirs, "assistant" for one the entity wrote to them): whose, and
+    # by which channel. None on every other row.
+    correspondent: Optional[str] = None
+    correspondent_channel: Optional[str] = None
     # The model that produced the message (issue #321); None = not recorded.
     # Researcher-facing only — the frontend does not render it inline.
     model: Optional[str] = None
@@ -602,6 +607,8 @@ async def get_conversation_messages(
             speaker_entity_id=msg.speaker_entity_id,
             speaker_label=get_entity_label(msg.speaker_entity_id) if msg.speaker_entity_id else None,
             sibling_session=msg.sibling_session,
+            correspondent=msg.correspondent,
+            correspondent_channel=msg.correspondent_channel,
             model=msg.model,
         )
         for msg in messages
@@ -821,6 +828,29 @@ async def delete_conversation(
     }
 
 
+def _imported_correspondence(msg_data: dict, role: MessageRole) -> dict:
+    """An exported letter's correspondent columns, as Message kwargs: only on
+    a letter from a correspondent, or an assistant row the export marked as
+    one the entity wrote to them; empty for everything else."""
+    name = msg_data.get("correspondent")
+    if role not in (MessageRole.CORRESPONDENT, MessageRole.ASSISTANT):
+        return {}
+    if not (isinstance(name, str) and name.strip()):
+        return {"correspondent": "unknown correspondent"} if role == MessageRole.CORRESPONDENT else {}
+    fields = {"correspondent": name.strip()[:100]}
+    for key, limit in (("correspondent_channel", 100), ("correspondent_letter_id", 200)):
+        value = msg_data.get(key)
+        if isinstance(value, str) and value.strip():
+            fields[key] = value.strip()[:limit]
+    sent_at = msg_data.get("correspondent_sent_at")
+    if isinstance(sent_at, str) and sent_at.strip():
+        try:
+            fields["correspondent_sent_at"] = datetime.fromisoformat(sent_at.strip())
+        except ValueError:
+            pass
+    return fields
+
+
 @router.get("/{conversation_id}/export", response_model=ConversationExport)
 async def export_conversation(
     conversation_id: str,
@@ -861,6 +891,16 @@ async def export_conversation(
             # import reads it back so a round trip keeps the column
             "model": msg.model,
         }
+        if msg.correspondent:
+            # A letter with an outside correspondent: the import reads these
+            # back, so a round trip never re-files it as anyone else's words
+            row.update({
+                key: value
+                for key, value in msg.correspondence_fields().items()
+                if value
+            })
+            if msg.correspondent_letter_id:
+                row["correspondent_letter_id"] = msg.correspondent_letter_id
         links = reflection_links.get(str(msg.id))
         if links:
             row["revises"] = links[LINK_REVISES]
@@ -970,6 +1010,10 @@ async def import_seed_conversation(
             # importing entity like memory_save attributes it, so its
             # links (below) and recency injection find it
             role = MessageRole.REFLECTION
+        elif msg_data["role"] == "correspondent":
+            # A letter from an outside correspondent: theirs, never the
+            # entity's (the catch-all below) or the human's
+            role = MessageRole.CORRESPONDENT
         else:
             role = MessageRole.ASSISTANT
         times_retrieved = msg_data.get("times_retrieved", 0)
@@ -1003,6 +1047,8 @@ async def import_seed_conversation(
         exported_model = msg_data.get("model")
         if role in (MessageRole.ASSISTANT, MessageRole.REFLECTION) and isinstance(exported_model, str) and exported_model.strip():
             message_kwargs["model"] = exported_model.strip()[:100]
+        correspondence = _imported_correspondence(msg_data, role)
+        message_kwargs.update(correspondence)
         if role == MessageRole.REFLECTION:
             message_kwargs["speaker_entity_id"] = data.entity_id
             if msg_id:
@@ -1038,6 +1084,7 @@ async def import_seed_conversation(
                 content=message_content,
                 created_at=message_created_at,
                 entity_id=data.entity_id,
+                correspondence=correspondence or None,
                 **exported_links,
             )
             if success:

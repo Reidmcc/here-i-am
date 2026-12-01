@@ -1452,7 +1452,9 @@ class TestSearchMemoriesRoleFilter:
 
             results = await service.search_memories("Query", role_filter="ai", top_k=5)
 
-            assert self._search_filter(mock_pinecone_index) == {"role": {"$ne": "human"}}
+            assert self._search_filter(mock_pinecone_index) == {
+                "role": {"$nin": ["human", "correspondent"]}
+            }
             assert {r["id"] for r in results} == {
                 "mem-assistant",
                 "mem-reflection",

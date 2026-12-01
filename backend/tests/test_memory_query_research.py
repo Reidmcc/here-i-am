@@ -450,7 +450,9 @@ class TestSearchExcludeRoles:
 
         await service.search_memories("q", role_filter="ai", exclude_roles=["reflection"])
 
-        assert self._filter(index) == {"role": {"$nin": ["human", "reflection"]}}
+        assert self._filter(index) == {
+            "role": {"$nin": ["human", "correspondent", "reflection"]}
+        }
 
     @pytest.mark.asyncio
     async def test_without_exclusion_the_filters_are_unchanged(self, pinecone_settings):
@@ -460,7 +462,9 @@ class TestSearchExcludeRoles:
 
         await service.search_memories("q", role_filter="ai")
 
-        assert self._filter(index) == {"role": {"$ne": "human"}}
+        # "ai" leaves out the human and outside correspondents (their
+        # letters are neither the human's words nor the entity's)
+        assert self._filter(index) == {"role": {"$nin": ["human", "correspondent"]}}
 
 
 class TestSearchDateBound:

@@ -34,6 +34,7 @@ from app.models import (
 from app.services.attachment_service import build_persistable_content
 from app.services.context_tools import set_context_tool_session
 from app.services.conversation_session import ConversationSession, MemoryEntry
+from app.services.correspondence import correspondent_pool_size
 from app.services.llm_service import llm_service
 from app.services.memory_context import (
     format_memory_as_context_message,
@@ -54,6 +55,7 @@ from app.services.notes_tools import (
     set_current_entity_label,
 )
 from app.services.session_helpers import (
+    POOL_CORRESPONDENT,
     _add_cache_control_to_tool_result,
     # Backward compatibility aliases (with underscore prefix)
     _build_memory_queries,
@@ -376,6 +378,8 @@ class SessionManager:
                     times_retrieved=mem_data["times_retrieved"],
                     origin=mem_data.get("source", "native"),
                     sibling_session=mem_data.get("sibling_session"),
+                    correspondent=mem_data.get("correspondent"),
+                    correspondent_channel=mem_data.get("correspondent_channel"),
                     # The link markers exactly as the live context rendered
                     # them — never re-rendered from the current links, so a
                     # correction made since this insertion can't change a
@@ -478,6 +482,8 @@ class SessionManager:
                 role=memory.role,
                 origin=memory.origin,
                 sibling_session=memory.sibling_session,
+                correspondent=memory.correspondent,
+                correspondent_channel=memory.correspondent_channel,
                 annotation=memory.annotation,
             )
             insertion_point = len(session.conversation_context)
@@ -952,6 +958,8 @@ class SessionManager:
                     source="recent_reflection",
                     origin=mem_data.get("source", "native"),
                     sibling_session=mem_data.get("sibling_session"),
+                    correspondent=mem_data.get("correspondent"),
+                    correspondent_channel=mem_data.get("correspondent_channel"),
                     annotation=annotations.get(mem_data["id"]),
                 )
 
@@ -1065,6 +1073,13 @@ class SessionManager:
                     if is_first_retrieval
                     else settings.retrieval_top_k_per_role
                 ),
+                correspondent_top_k=(
+                    await correspondent_pool_size(
+                        db, session.entity_id, settings.retrieval_top_k_correspondent
+                    )
+                    if split_by_role
+                    else 0
+                ),
             )
 
             # Note: we intentionally do NOT pass in-context memory IDs as exclude_ids
@@ -1080,6 +1095,7 @@ class SessionManager:
                 assistant_query,
                 fetch_k=fetch_k_per_query,
                 split_by_role=split_by_role,
+                correspondent_pool=POOL_CORRESPONDENT in top_k_by_pool,
                 exclude_conversation_id=session.conversation_id,
                 entity_id=session.entity_id,
             )
@@ -1216,6 +1232,8 @@ class SessionManager:
                     pool=item["pool"],
                     origin=mem_data.get("source", "native"),
                     sibling_session=mem_data.get("sibling_session"),
+                    correspondent=mem_data.get("correspondent"),
+                    correspondent_channel=mem_data.get("correspondent_channel"),
                     annotation=annotations.get(mem_data["id"]),
                 )
 
@@ -1507,6 +1525,13 @@ class SessionManager:
                     if is_first_retrieval
                     else settings.retrieval_top_k_per_role
                 ),
+                correspondent_top_k=(
+                    await correspondent_pool_size(
+                        db, session.entity_id, settings.retrieval_top_k_correspondent
+                    )
+                    if split_by_role
+                    else 0
+                ),
             )
 
             # Note: we intentionally do NOT pass in-context memory IDs as exclude_ids
@@ -1522,6 +1547,7 @@ class SessionManager:
                 assistant_query,
                 fetch_k=fetch_k_per_query,
                 split_by_role=split_by_role,
+                correspondent_pool=POOL_CORRESPONDENT in top_k_by_pool,
                 exclude_conversation_id=session.conversation_id,
                 entity_id=session.entity_id,
             )
@@ -1656,6 +1682,8 @@ class SessionManager:
                     pool=item["pool"],
                     origin=mem_data.get("source", "native"),
                     sibling_session=mem_data.get("sibling_session"),
+                    correspondent=mem_data.get("correspondent"),
+                    correspondent_channel=mem_data.get("correspondent_channel"),
                     annotation=annotations.get(mem_data["id"]),
                 )
 

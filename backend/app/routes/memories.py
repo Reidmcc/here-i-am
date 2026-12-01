@@ -25,7 +25,14 @@ SEARCH_ENRICHMENT_TIMEOUT_SECONDS = 15
 # Only these roles are vectorized into Pinecone; tool exchanges and system
 # messages live in SQL for conversation replay but are never memories, so the
 # memory browser must not show them.
-MEMORY_ROLES = (MessageRole.HUMAN, MessageRole.ASSISTANT, MessageRole.REFLECTION)
+# Letters from outside correspondents are memories too, browsable as their
+# own role ("correspondent"); see services/correspondence.py
+MEMORY_ROLES = (
+    MessageRole.HUMAN,
+    MessageRole.ASSISTANT,
+    MessageRole.REFLECTION,
+    MessageRole.CORRESPONDENT,
+)
 
 
 class MemoryResponse(BaseModel):
@@ -182,6 +189,10 @@ async def list_memories(
             "status_set_by": msg.status_set_by,
             "status_set_at": msg.status_set_at,
             "model": msg.model,
+            # Whose letter, when the row is one exchanged with an outside
+            # correspondent (None on every other row)
+            "correspondent": msg.correspondent,
+            "correspondent_channel": msg.correspondent_channel,
         })
 
     # Sort

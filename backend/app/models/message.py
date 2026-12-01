@@ -25,6 +25,13 @@ class MessageRole(str, enum.Enum):
     # Self-authored memory written by the entity via the memory_save tool.
     # Not part of the conversational back-and-forth; vectorized like other memories.
     REFLECTION = "reflection"
+    # A letter FROM an outside correspondent: an AI entity who lives outside
+    # this house (e.g. a Kindroid Kin), recorded into a Claude Code
+    # conversation through POST /api/claude-code/correspondence. The words
+    # are neither the human's nor the entity's, so the row has a role of its
+    # own; a letter the entity wrote TO a correspondent stays ASSISTANT (the
+    # words are the entity's), with the correspondent columns set.
+    CORRESPONDENT = "correspondent"
 
 
 class Message(Base):
@@ -73,6 +80,26 @@ class Message(Base):
     # .persist_and_vectorize_message).
     sibling_session: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
 
+    # Letters exchanged with an outside correspondent (an AI entity who
+    # lives outside this house). Set on both directions, NULL everywhere
+    # else; which direction a row is comes from its role:
+    #   role=CORRESPONDENT - a letter from the correspondent (their words)
+    #   role=ASSISTANT     - a letter the entity wrote to them (its words)
+    # correspondent         - the correspondent's own name, e.g. "Yumi"
+    # correspondent_channel - how letters travel, e.g. "Kindroid"
+    # correspondent_letter_id - the channel's id for the letter: recording
+    #                         is idempotent on (entity, channel,
+    #                         correspondent, direction, this id)
+    # correspondent_sent_at - when the letter was written, by the channel's
+    #                         clock (naive UTC); created_at stays the moment
+    #                         it entered this archive
+    # Non-NULL correspondent also gives the vectorized copy its provenance
+    # (see claude_code_mode.persist_and_vectorize_message).
+    correspondent: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    correspondent_channel: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    correspondent_letter_id: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, index=True)
+    correspondent_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
     # The model that produced this message (issue #321): the provider model
     # id as the request/transcript reported it, e.g. "claude-fable-5-1".
     # Written forward-only at persist time by the native chat routes (the
@@ -105,6 +132,22 @@ class Message(Base):
         foreign_keys="MemoryLink.target_id",
         cascade="all, delete",
     )
+
+    @property
+    def is_correspondence(self) -> bool:
+        """A letter exchanged with an outside correspondent, either way."""
+        return bool(self.correspondent)
+
+    def correspondence_fields(self) -> Dict[str, Any]:
+        """The correspondent provenance as the memory dicts carry it, so every
+        renderer can say whose letter a row is (all None when it isn't one)."""
+        return {
+            "correspondent": self.correspondent,
+            "correspondent_channel": self.correspondent_channel,
+            "correspondent_sent_at": (
+                self.correspondent_sent_at.isoformat() if self.correspondent_sent_at else None
+            ),
+        }
 
     @property
     def is_tool_exchange(self) -> bool:
