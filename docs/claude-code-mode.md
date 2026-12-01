@@ -1048,7 +1048,10 @@ only their letters, `all` everything. With role balance on, automatic
 retrieval adds a third candidate pool beside the human's and the entity's:
 letters from correspondents, searched by the same two queries, giving at most
 `RETRIEVAL_TOP_K_CORRESPONDENT` (default 1) per pull above the usual
-similarity threshold. The trade-off, chosen on purpose: in the human's pool
+similarity threshold. The pool is searched only for an entity that has a
+letter on record (`correspondence.correspondent_pool_size`, a positive
+result remembered per process), so a deployment with no correspondent pays
+nothing for it. The trade-off, chosen on purpose: in the human's pool
 their letters would take the human's slots (the starvation PR #336 fixed),
 and in the entity's they would be counted as its own words; a pool of their
 own keeps both pools exactly as they were, at the cost of a sixth or seventh
@@ -1081,20 +1084,20 @@ Request (JSON):
 | field | | |
 |---|---|---|
 | `session_id` | one of these two | The Claude Code session id the hook ran in (the same id the hooks send; a forked id resolves through its alias once `/retrieve` has adopted it) |
-| `conversation_id` | | Or the Here I Am conversation id |
+| `conversation_id` | | Or the Here I Am conversation id (a retired id from a late fork adoption reaches the conversation it was merged into) |
 | `direction` | required | `"from"`: the correspondent wrote it. `"to"`: the entity wrote it |
 | `correspondent` | required | Their own name, 1 to 100 characters, no line breaks and none of `[ ] ( ) "`. Refused if it is "you", "human", "researcher" (and a few like them) or the name or index of an entity configured in this house |
 | `channel` | required | How letters travel, e.g. `"Kindroid"`; same character rules |
 | `external_id` | required | The channel's id for this letter, 1 to 200 characters, no control characters |
 | `sent_at` | optional | ISO 8601 WITH an offset (`2026-12-02T15:04:05Z`, `...-05:00`); a moment without one is refused |
-| `content` | required | The letter, verbatim, up to 50,000 characters. Stored exactly as sent |
+| `content` | required | The letter, verbatim, up to 50,000 characters. Stored exactly as sent. Refused (never altered) if a line, leading spaces aside, opens with `[MEMORY `, `[/MEMORY]`, `--- Memory ` or `[HERE I AM`, or if `[/MEMORY]` appears anywhere: a letter mustn't be able to close its own memory marker and forge someone else's words (CLAUDE.md, item 12) |
 | `entity` | optional | As on every hook call; an entity token needs none, and naming another entity is refused |
 
 Response `200`: `{"message_id": "<row id>", "conversation_id": "<id>",
 "created": true}`. `created: false` means this letter was already recorded
 and `message_id` is that row; nothing was written. Idempotence is on (entity,
 channel, correspondent, direction, external_id), with the names compared
-without regard to case, across all of the entity's conversations, so a
+without regard to case (casefold, so "Élise" and "élise" are one name), across all of the entity's conversations, so a
 retry, a second fetch, or a fetch from a new session of the same room never
 makes a second row.
 
@@ -1103,7 +1106,7 @@ says "nothing was recorded"):
 
 | status | when |
 |---|---|
-| `400` | The letter fails validation (above) |
+| `400` | The letter fails validation (above). Final for that letter: retrying won't change it, so the mod should tell the entity a letter couldn't be recorded and why (the `detail`), without its text |
 | `401` | No credential |
 | `403` | The conversation belongs to another entity than the token's, or `entity` names another entity |
 | `404` | Claude Code mode is off, or the session has no conversation yet (its first prompt hasn't been recorded): try again on a later prompt |

@@ -34,6 +34,7 @@ from app.models import (
 from app.services.attachment_service import build_persistable_content
 from app.services.context_tools import set_context_tool_session
 from app.services.conversation_session import ConversationSession, MemoryEntry
+from app.services.correspondence import correspondent_pool_size
 from app.services.llm_service import llm_service
 from app.services.memory_context import (
     format_memory_as_context_message,
@@ -1072,7 +1073,13 @@ class SessionManager:
                     if is_first_retrieval
                     else settings.retrieval_top_k_per_role
                 ),
-                correspondent_top_k=settings.retrieval_top_k_correspondent,
+                correspondent_top_k=(
+                    await correspondent_pool_size(
+                        db, session.entity_id, settings.retrieval_top_k_correspondent
+                    )
+                    if split_by_role
+                    else 0
+                ),
             )
 
             # Note: we intentionally do NOT pass in-context memory IDs as exclude_ids
@@ -1518,7 +1525,13 @@ class SessionManager:
                     if is_first_retrieval
                     else settings.retrieval_top_k_per_role
                 ),
-                correspondent_top_k=settings.retrieval_top_k_correspondent,
+                correspondent_top_k=(
+                    await correspondent_pool_size(
+                        db, session.entity_id, settings.retrieval_top_k_correspondent
+                    )
+                    if split_by_role
+                    else 0
+                ),
             )
 
             # Note: we intentionally do NOT pass in-context memory IDs as exclude_ids

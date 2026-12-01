@@ -1226,9 +1226,8 @@ async def _correspondence_conversation(
     if session_id:
         conversation = await cc.get_conversation_for_session(db, session_id)
     else:
-        conversation = (await db.execute(
-            select(Conversation).where(Conversation.id == conversation_id)
-        )).scalar_one_or_none()
+        # The row, or the one a late fork adoption merged a retired id into
+        conversation = await cc.resolve_conversation_id(db, conversation_id)
     if conversation is None:
         raise HTTPException(
             status_code=404,

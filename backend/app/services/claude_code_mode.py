@@ -55,6 +55,7 @@ from app.models import (
     MessageRole,
 )
 from app.services import compact_talk
+from app.services.correspondence import correspondent_pool_size
 from app.services.local_time import local_date, to_local
 from app.services.memory_context import (
     SINCE_THIS_SESSION_WAS_TOLD,
@@ -2120,7 +2121,13 @@ async def retrieve_for_prompt(
             if is_first_retrieval
             else settings.retrieval_top_k_per_role
         ),
-        correspondent_top_k=settings.retrieval_top_k_correspondent,
+        correspondent_top_k=(
+            await correspondent_pool_size(
+                db, entity_index, settings.retrieval_top_k_correspondent
+            )
+            if split_by_role
+            else 0
+        ),
     )
 
     assistant_query = await _last_assistant_content(db, conversation.id)

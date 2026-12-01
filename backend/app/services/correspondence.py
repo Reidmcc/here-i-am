@@ -22,8 +22,16 @@ Two directions, two kinds of row:
   wrote to Yumi, ...)").
 
 Recording is idempotent on (entity, channel, correspondent, direction,
-external id), compared without regard to case, so a retried call or a
-second fetch of the same letter returns the row already there.
+external id), names compared without regard to case (casefold, in Python:
+SQLite's lower() folds ASCII only), so a retried call or a second fetch of
+the same letter returns the row already there.
+
+A letter may not carry a line that would read as this house's own
+structure: a memory marker's open or close, an archive reader's header, a
+hook block's header. Markers paste a memory's text in raw, so such a line
+in a letter could end the letter's marker early and make what follows read
+as someone else's words (the human's, say). The letter is refused with the
+reason, never altered: what is recorded is verbatim or nothing.
 """
 
 import asyncio
@@ -33,7 +41,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import EntityConfig
@@ -65,6 +73,18 @@ RESERVED_NAMES = frozenset({
 # Characters the memory markers use as structure ([MEMORY ... - label - ...],
 # and the label's own parenthesis)
 _STRUCTURAL_CHARS = set('[]()"')
+
+# Line openings that read as the house's own structure (see the module
+# docstring), checked on each line with leading whitespace removed, plus the
+# marker's close anywhere in the text.
+STRUCTURE_LINE_PREFIXES = ("[MEMORY ", "[/MEMORY]", "--- Memory ", "[HERE I AM")
+STRUCTURE_ANYWHERE = ("[/MEMORY]",)
+
+# Which entities have any letter from a correspondent, once seen: the third
+# retrieval pool searches only for these, so a deployment that never had a
+# correspondent pays nothing for it. Positive results only (letters are
+# added, not removed, in ordinary use); a negative is checked again.
+_entities_with_letters: set = set()
 
 # One lock for every recording: the idempotency check and the insert must
 # not interleave, and letters are few enough that one lock costs nothing.
@@ -177,6 +197,13 @@ def validate_letter(
         raise LetterRefused("external_id contains a line break or control character.")
     if not (content or "").strip():
         raise LetterRefused("The letter is empty.")
+    structure = _structure_line(content)
+    if structure:
+        raise LetterRefused(
+            f"The letter has a line that would read as this house's own structure "
+            f"({structure!r}): inside a memory it could make what follows read as "
+            "someone else's words."
+        )
     if len(content) > MAX_CONTENT_CHARS:
         raise LetterRefused(f"The letter is longer than {MAX_CONTENT_CHARS} characters.")
     return LetterIn(
@@ -189,6 +216,19 @@ def validate_letter(
     )
 
 
+def _structure_line(content: str):
+    """The first piece of the letter that reads as house structure, or None."""
+    for marker in STRUCTURE_ANYWHERE:
+        if marker in content:
+            return marker
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        for prefix in STRUCTURE_LINE_PREFIXES:
+            if stripped.startswith(prefix):
+                return prefix
+    return None
+
+
 def role_for(direction: str) -> MessageRole:
     return MessageRole.CORRESPONDENT if direction == DIRECTION_FROM else MessageRole.ASSISTANT
 
@@ -197,21 +237,61 @@ async def find_recorded_letter(
     db: AsyncSession, entity_id: str, letter: LetterIn
 ) -> Optional[Message]:
     """The row already recording this letter for this entity, in any of its
-    conversations, or None."""
+    conversations, or None. SQL narrows on what compares exactly (the
+    letter id, which is indexed, the direction and the entity); the names
+    are compared here with casefold(), since SQLite's lower() folds ASCII
+    only and a stored "Élise" would never meet an incoming one."""
     result = await db.execute(
         select(Message)
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(
             Conversation.entity_id == entity_id,
             Message.correspondent_letter_id == letter.external_id,
-            func.lower(Message.correspondent_channel) == letter.channel.lower(),
-            func.lower(Message.correspondent) == letter.correspondent.lower(),
             Message.role == role_for(letter.direction),
         )
         .order_by(Message.created_at)
-        .limit(1)
     )
-    return result.scalar_one_or_none()
+    channel = letter.channel.casefold()
+    name = letter.correspondent.casefold()
+    for message in result.scalars():
+        if (
+            (message.correspondent_channel or "").casefold() == channel
+            and (message.correspondent or "").casefold() == name
+        ):
+            return message
+    return None
+
+
+async def entity_has_letters(db: AsyncSession, entity_id: Optional[str]) -> bool:
+    """Whether any letter from a correspondent is recorded for this entity
+    (unknown entity: True, so the pool is never turned off by a guess)."""
+    if not entity_id:
+        return True
+    if entity_id in _entities_with_letters:
+        return True
+    found = (await db.execute(
+        select(Message.id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.entity_id == entity_id,
+            Message.role == MessageRole.CORRESPONDENT,
+        )
+        .limit(1)
+    )).first()
+    if found:
+        _entities_with_letters.add(entity_id)
+    return bool(found)
+
+
+async def correspondent_pool_size(
+    db: AsyncSession, entity_id: Optional[str], configured: int
+) -> int:
+    """How many letters the third retrieval pool may give this entity:
+    the configured number, or 0 when the entity has no letters at all (so
+    its two extra searches are skipped)."""
+    if configured <= 0:
+        return 0
+    return configured if await entity_has_letters(db, entity_id) else 0
 
 
 async def record_letter(
@@ -250,6 +330,8 @@ async def record_letter(
             token_count=count_tokens(letter.content),
             correspondence=correspondence,
         )
+        if letter.direction == DIRECTION_FROM:
+            _entities_with_letters.add(entity.index_name)
     logger.info(
         "[CORRESPONDENCE] Recorded a letter %s %s (%s, id %s) as message %s in "
         "conversation %s",

@@ -111,6 +111,23 @@ export function updateMemoriesPanel() {
  * @param {Object} mem - Memory object
  * @returns {string} - HTML string
  */
+/**
+ * A memory's role as the panels show it, escaped. A letter exchanged with an
+ * outside correspondent (an AI entity who lives outside this house) says
+ * whose it is: "letter from Yumi (Kindroid)" or "letter to Yumi (Kindroid)".
+ * The name and channel come from outside the deployment, so they are escaped.
+ * @param {Object} mem - Memory with role and optional correspondent fields
+ * @returns {string} HTML-safe label
+ */
+export function roleLabel(mem) {
+    if (mem.correspondent) {
+        const way = mem.role === 'correspondent' ? 'from' : 'to';
+        const channel = mem.correspondent_channel ? ` (${mem.correspondent_channel})` : '';
+        return escapeHtml(`letter ${way} ${mem.correspondent}${channel}`);
+    }
+    return escapeHtml(mem.role || '');
+}
+
 function renderMemoryItem(mem) {
     const isExpanded = state.expandedMemoryIds.has(mem.id);
     const fullContent = mem.content || mem.content_preview || '';
@@ -123,7 +140,7 @@ function renderMemoryItem(mem) {
     return `
         <div class="memory-item${isExpanded ? ' expanded' : ''}" data-memory-id="${mem.id}">
             <div class="memory-item-header">
-                <span>${mem.role}${expandHint}</span>
+                <span>${roleLabel(mem)}${expandHint}</span>
                 <span>Retrieved ${mem.times_retrieved}× &middot; Score: ${(mem.score || 0).toFixed(2)}</span>
             </div>
             <div class="memory-item-content">${escapeHtml(displayContent)}</div>
@@ -376,7 +393,7 @@ export async function loadMemoryList() {
             <div class="memory-list-item${canExpand ? ' expandable' : ''}" data-memory-id="${mem.id}">
                 <div class="memory-list-item-header">
                     <span>
-                        <span class="memory-list-item-role">${mem.role}</span>
+                        <span class="memory-list-item-role">${roleLabel(mem)}</span>
                         ${canExpand ? EXPAND_HINT : ''}
                     </span>
                     <span class="memory-list-item-stats">
@@ -429,7 +446,7 @@ export async function searchMemories() {
             <div class="memory-list-item${canExpand ? ' expandable' : ''}" data-memory-id="${mem.id}">
                 <div class="memory-list-item-header">
                     <span>
-                        <span class="memory-list-item-role">${mem.role}</span>
+                        <span class="memory-list-item-role">${roleLabel(mem)}</span>
                         ${canExpand ? EXPAND_HINT : ''}
                     </span>
                     <span class="memory-list-item-stats">
@@ -542,7 +559,7 @@ export async function loadMemoryOverrides() {
                 <div class="memory-list-item-header">
                     <span>
                         <span class="memory-list-item-role">
-                            ${escapeHtml(mem.role)}
+                            ${roleLabel(mem)}
                             <span class="memory-status-badge ${mem.memory_status}">${mem.memory_status}</span>
                         </span>
                         ${canExpand ? EXPAND_HINT : ''}
