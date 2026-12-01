@@ -194,7 +194,12 @@ class VectorRebuildService:
             await db.execute(
                 select(Message).where(
                     Message.role.in_(
-                        (MessageRole.HUMAN, MessageRole.ASSISTANT, MessageRole.REFLECTION)
+                        (
+                            MessageRole.HUMAN,
+                            MessageRole.ASSISTANT,
+                            MessageRole.REFLECTION,
+                            MessageRole.CORRESPONDENT,
+                        )
                     )
                 )
             )
@@ -225,6 +230,18 @@ class VectorRebuildService:
                     continue
                 for index_name in participants:
                     self._plan_record(plans, index_name, msg, "human", content)
+
+            elif msg.role == MessageRole.CORRESPONDENT:
+                # A letter from an outside correspondent, in a Claude Code
+                # conversation (always single-entity): vectorized as
+                # role="correspondent", neither the human's words nor the
+                # entity's
+                if not (msg.content or "").strip():
+                    result["skipped"]["empty_content"] += 1
+                    continue
+                self._plan_record(
+                    plans, participants[0], msg, "correspondent", msg.content
+                )
 
             elif msg.role == MessageRole.ASSISTANT:
                 if not (msg.content or "").strip():
@@ -365,6 +382,18 @@ class VectorRebuildService:
         # Matches store_memory: only set when present (no null metadata)
         if role == "sibling" and msg.sibling_session:
             record["sibling_session"] = msg.sibling_session
+        # A letter exchanged with an outside correspondent, either way
+        for key, value in (
+            ("correspondent", msg.correspondent),
+            ("correspondent_channel", msg.correspondent_channel),
+            ("correspondent_letter_id", msg.correspondent_letter_id),
+            (
+                "correspondent_sent_at",
+                msg.correspondent_sent_at.isoformat() if msg.correspondent_sent_at else None,
+            ),
+        ):
+            if value:
+                record[key] = value
         if msg.model:
             record["model"] = msg.model
         for kind in (LINK_REVISES, LINK_CITES):
@@ -560,6 +589,7 @@ class VectorRebuildService:
                     ),
                     sibling_session=record.get("sibling_session"),
                     model=record.get("model"),
+                    **record.get("correspondence", {}),
                 )
             )
 
@@ -656,6 +686,10 @@ class VectorRebuildService:
             role, speaker, authoritative = MessageRole.ASSISTANT, index_name, True
         elif raw_role == "reflection":
             role, speaker, authoritative = MessageRole.REFLECTION, index_name, True
+        elif raw_role == "correspondent":
+            # A letter from an outside correspondent: their own role, never
+            # read as another entity's assistant message below
+            role, speaker, authoritative = MessageRole.CORRESPONDENT, None, True
         elif raw_role == "sibling":
             # An inter-session message recorded in a Claude Code
             # conversation: an ASSISTANT row whose sibling_session column
@@ -674,6 +708,21 @@ class VectorRebuildService:
         # record (store_memory mirrors Message.model); absent means the row
         # was never attributed, and restore keeps it NULL rather than guess.
         model = str(metadata.get("model") or "").strip() or None
+
+        # A letter exchanged with an outside correspondent (store_memory
+        # mirrors the columns); only on rows that are letters
+        correspondence: Dict[str, Any] = {}
+        if metadata.get("correspondent"):
+            for key in ("correspondent", "correspondent_channel", "correspondent_letter_id"):
+                if metadata.get(key):
+                    correspondence[key] = str(metadata[key])
+            try:
+                if metadata.get("correspondent_sent_at"):
+                    correspondence["correspondent_sent_at"] = datetime.fromisoformat(
+                        str(metadata["correspondent_sent_at"])
+                    )
+            except ValueError:
+                pass
 
         # A reflection's links, mirrored by store_memory (full ids)
         links = {
@@ -704,6 +753,7 @@ class VectorRebuildService:
             "speaker_entity_id": speaker,
             "sibling_session": sibling_session,
             "model": model,
+            "correspondence": correspondence,
             LINK_REVISES: links[LINK_REVISES],
             LINK_CITES: links[LINK_CITES],
             "preview_only": preview_only,

@@ -386,6 +386,20 @@ class Settings(BaseSettings):
     # merged pool). Separate first-turn / later-turn values, mirroring them.
     initial_retrieval_top_k_per_role: int = 3
     retrieval_top_k_per_role: int = 3
+    # A third pool, with role balance on: letters FROM outside correspondents
+    # (AI entities who live outside this house, recorded through
+    # POST /api/claude-code/correspondence). Their words are neither the
+    # human's nor the entity's, so they join neither of the two pools above:
+    # in the human's they would take slots from the human's own words (the
+    # starvation PR #336 fixed), and in the entity's they would be counted
+    # as its own. Their pool is searched by the same two queries and gives
+    # at most this many per retrieval, above the same similarity threshold,
+    # so a turn that has nothing to do with a correspondent gets none and a
+    # short pool returns fewer, never filler. 0 turns the pool off: letters
+    # then surface only when deliberately sought (memory_query
+    # source="correspondent", the archive readers). With role balance off
+    # they compete in the one merged pool like everything else.
+    retrieval_top_k_correspondent: int = 1
 
     # Recent reflections on the first turn
     # When True, the most recently created reflection memories (self-authored

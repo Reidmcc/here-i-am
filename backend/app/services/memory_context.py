@@ -221,7 +221,34 @@ def format_archive_change_notice(
     return "\n".join(lines)
 
 
-def memory_role_label(role: str, sibling_session: Optional[str] = None) -> str:
+def _through(channel: Optional[str]) -> str:
+    return f", through {channel}" if channel else ""
+
+
+def correspondence_phrase(
+    role: str, correspondent: Optional[str], channel: Optional[str] = None
+) -> Optional[str]:
+    """
+    The parenthesis every renderer puts after a letter exchanged with an
+    outside correspondent (an AI entity who lives outside this house), or
+    None for any other row: "a letter to you, through Kindroid" for one
+    the correspondent wrote (role "correspondent"), "a letter you wrote to
+    Yumi, through Kindroid" for one the entity wrote (an assistant row
+    with the correspondent columns set).
+    """
+    if role == "correspondent":
+        return f"a letter to you{_through(channel)}"
+    if correspondent:
+        return f"a letter you wrote to {correspondent}{_through(channel)}"
+    return None
+
+
+def memory_role_label(
+    role: str,
+    sibling_session: Optional[str] = None,
+    correspondent: Optional[str] = None,
+    correspondent_channel: Optional[str] = None,
+) -> str:
     """
     Provenance label for the original speaker of a memory, as rendered in
     memory markers ([MEMORY <id> from <date> - <role label> - <origin>]).
@@ -232,7 +259,20 @@ def memory_role_label(role: str, sibling_session: Optional[str] = None) -> str:
     in a Claude Code conversation: still the entity's own words ("from
     you"), but authored in the named sibling session rather than the
     conversation the memory lives in.
+
+    correspondent / correspondent_channel mark a letter exchanged with an
+    outside correspondent: from them (role "correspondent": "originally
+    from Yumi (a letter to you, through Kindroid)") or from the entity to
+    them ("originally from you (a letter you wrote to Yumi, ...)").
     """
+    phrase = correspondence_phrase(role, correspondent, correspondent_channel)
+    if phrase:
+        speaker = (
+            (correspondent or "an outside correspondent")
+            if role == "correspondent"
+            else "you"
+        )
+        return f"originally from {speaker} ({phrase})"
     if sibling_session:
         return f'originally from you (inter-session message from "{sibling_session}")'
     if role == "assistant":
@@ -258,8 +298,12 @@ def _link_speaker(
     label = (entity_labels or {}).get(speaker, speaker) if other else None
     if role == "human":
         return "human"
+    if role == "correspondent":
+        return f"{end.get('correspondent') or 'correspondent'}, letter"
     if role == "reflection":
         return f"{label}'s reflection" if other else "reflection"
+    if end.get("correspondent"):
+        return f"you, letter to {end['correspondent']}"
     if end.get("sibling_session"):
         return "you, inter-session"
     if role == "assistant":
@@ -377,6 +421,8 @@ def format_memory_as_context_message(
     origin: str = "native",
     sibling_session: Optional[str] = None,
     annotation: Optional[str] = None,
+    correspondent: Optional[str] = None,
+    correspondent_channel: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Format a memory as a user message for insertion into conversation context.
@@ -407,13 +453,17 @@ def format_memory_as_context_message(
                 Fixed at insertion: native callers store it on the memory's
                 ConversationMemoryLink and reload passes that stored text
                 back, so a link made later never re-renders a cached marker.
+        correspondent / correspondent_channel: For a letter exchanged with
+                an outside correspondent, whose and by which channel (see
+                memory_role_label). From the message row, like
+                sibling_session.
 
     Returns:
         Dict formatted as a conversation context message with memory metadata
     """
     # Format content with clear markers
     # The short ID lets the entity reference this memory in memory_mark/memory_release
-    role_label = memory_role_label(role, sibling_session)
+    role_label = memory_role_label(role, sibling_session, correspondent, correspondent_channel)
     short_id = memory_id[:8]
     origin_label = format_memory_origin(origin)
     annotation_lines = f"{annotation}\n" if annotation else ""

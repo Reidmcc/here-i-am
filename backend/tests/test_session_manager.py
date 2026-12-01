@@ -4233,9 +4233,12 @@ class TestSplitRolePools:
         return AsyncMock(side_effect=search)
 
     async def _run(self, db_session, sample_conversation, turns, *, balance=True,
-                   per_role=3, initial_per_role=None, merged_top_k=5):
+                   per_role=3, initial_per_role=None, merged_top_k=5,
+                   correspondent_top_k=0):
         """Process one message per entry of turns (each a ranked pool);
-        returns (per-turn new ids, the search mock of the last turn)."""
+        returns (per-turn new ids, the search mock of the last turn).
+        correspondent_top_k=0 keeps the outside correspondents' pool off, so
+        the two-pool tests read as they were written."""
         manager = SessionManager()
         full = {mem_id: self._memory(mem_id, role) for ranked in turns for mem_id, role in ranked}
         outcomes = []
@@ -4276,6 +4279,7 @@ class TestSplitRolePools:
                 per_role if initial_per_role is None else initial_per_role
             )
             mock_settings.retrieval_top_k_per_role = per_role
+            mock_settings.retrieval_top_k_correspondent = correspondent_top_k
             mock_settings.recent_reflections_enabled = False
 
             session = manager.create_session(sample_conversation.id)

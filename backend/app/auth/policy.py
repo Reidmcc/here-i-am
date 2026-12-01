@@ -41,6 +41,9 @@ ENTITY_ROUTES = frozenset({
     ("POST", "/api/claude-code/compact-talk/taken"),
     ("POST", "/api/claude-code/compact-talk/cancel"),
     ("POST", "/api/claude-code/session-end"),
+    # Letters with outside correspondents, recorded by a channel mod: binds
+    # the caller with _refuse_another_entitys_conversation before writing
+    ("POST", "/api/claude-code/correspondence"),
     ("POST", "/mcp"),
     # The MCP transport's other two verbs answer 405 (no stream, no
     # sessions); a client that tries them should hear that, not a refusal

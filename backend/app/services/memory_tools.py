@@ -60,7 +60,11 @@ from app.services.local_time import (
     local_stamp,
     read_in_zone,
 )
-from app.services.memory_context import format_memory_link_lines, format_memory_origin
+from app.services.memory_context import (
+    correspondence_phrase,
+    format_memory_link_lines,
+    format_memory_origin,
+)
 from app.services.memory_service import (
     EXCLUDE_INTER_SESSION,
     EXCLUDE_KIND_VECTOR_ROLES,
@@ -295,12 +299,28 @@ def get_in_context_memory_ids(ctx: Optional[MemoryToolContext] = None) -> set:
     return ids
 
 
-def _role_display(role: str, sibling_session: Optional[str] = None) -> str:
+def _role_display(
+    role: str,
+    sibling_session: Optional[str] = None,
+    correspondent: Optional[str] = None,
+    correspondent_channel: Optional[str] = None,
+) -> str:
     """Human-readable label for a memory's role in tool output.
 
     sibling_session marks an inter-session message recorded in a Claude Code
     conversation: the entity's own words, sent from the named sibling
-    session."""
+    session.
+
+    correspondent / correspondent_channel mark a letter exchanged with an
+    outside correspondent: "Yumi wrote (a letter to you, through Kindroid)"
+    for theirs, "You wrote (a letter you wrote to Yumi, ...)" for the
+    entity's own (the marker vocabulary's phrase, memory_context
+    .correspondence_phrase)."""
+    phrase = correspondence_phrase(role, correspondent, correspondent_channel)
+    if phrase:
+        if role == "correspondent":
+            return f"{correspondent or 'An outside correspondent'} wrote ({phrase})"
+        return f"You wrote ({phrase})"
     if sibling_session:
         return f'You said (inter-session message from "{sibling_session}")'
     if role == "assistant":
@@ -381,8 +401,15 @@ def _not_this_entitys_to_curate(message: Message, entity_id: str, verb: str) -> 
     entity curates the human's words and its own, as it revises only its
     own (memory_service.check_link_target), and not what another entity
     said.
+
+    A letter from an outside correspondent is curated like the human's
+    words: someone else's, but held in this entity's experience alone (the
+    row lives in its own Claude Code conversation, and the correspondent
+    keeps their own record in their own house), so pinning or releasing it
+    changes no one's memory but this entity's. It is still not this
+    entity's to revise (check_link_target refuses that).
     """
-    if message.role == MessageRole.HUMAN:
+    if message.role in (MessageRole.HUMAN, MessageRole.CORRESPONDENT):
         return None
     speaker = message.speaker_entity_id
     if speaker and speaker != entity_id:
@@ -1165,6 +1192,8 @@ async def query_memories(
                         "memory_status": mem_data.get("memory_status"),
                         "origin": mem_data.get("source", "native"),
                         "sibling_session": mem_data.get("sibling_session"),
+                        "correspondent": mem_data.get("correspondent"),
+                        "correspondent_channel": mem_data.get("correspondent_channel"),
                         "model": mem_data.get("model"),
                     })
 
@@ -1181,7 +1210,12 @@ async def query_memories(
             labels = _entity_labels()
             entries: List[Tuple[str, str]] = []
             for mem in memories:
-                role_label = _role_display(mem["role"], mem.get("sibling_session"))
+                role_label = _role_display(
+                    mem["role"],
+                    mem.get("sibling_session"),
+                    mem.get("correspondent"),
+                    mem.get("correspondent_channel"),
+                )
                 if isolated:
                     # A script reads the moment, not an age that moves
                     age_str = _format_stamp(mem["created_at"], tzinfo)
@@ -1333,6 +1367,7 @@ def _link_echo_line(
     item = {
         "role": message.role.value,
         "sibling_session": message.sibling_session,
+        **message.correspondence_fields(),
         "speaker_entity_id": message.speaker_entity_id,
         "conversation_id": str(conversation.id),
         "conversation_title": conversation.title,
@@ -1745,6 +1780,10 @@ def _archive_attribution(
     """
     role = item.get("role")
     sibling = item.get("sibling_session")
+    if role == "correspondent" or item.get("correspondent"):
+        return _role_display(
+            role, sibling, item.get("correspondent"), item.get("correspondent_channel")
+        )
     if sibling or role == "human":
         return _role_display(role, sibling)
     speaker = item.get("speaker_entity_id")
@@ -1783,6 +1822,10 @@ def _format_archive_item(
         format_memory_origin(item.get("source", "native")),
         _conversation_label(item),
     ]
+    if item.get("correspondent_sent_at"):
+        # When the letter was written, by its channel's clock; the stamp
+        # before it is when it entered this archive
+        parts.insert(2, f"written {_format_stamp(item['correspondent_sent_at'], tzinfo)}")
     flags = []
     status = item.get("memory_status")
     if status == "released":
@@ -2880,10 +2923,13 @@ MEMORY_QUERY_SCHEMA = {
                 "Who authored the memories to search. 'human' searches only "
                 "what the human said; 'ai' searches only AI-authored memories "
                 "(your own messages and saved reflections, and in a "
-                "multi-entity conversation the other entities' messages); "
+                "multi-entity conversation the other entities' messages, "
+                "and letters you wrote to outside correspondents); "
                 "'reflection' searches only reflections you saved with "
-                "memory_save; 'all' searches everything. Optional—omit it "
-                "to search all memories."
+                "memory_save; 'correspondent' searches only letters from "
+                "outside correspondents (AI entities who live outside this "
+                "house), which are neither 'human' nor 'ai'; 'all' searches "
+                "everything. Optional—omit it to search all memories."
             ),
             "default": SOURCE_ALL
         },
@@ -3281,7 +3327,8 @@ MEMORY_READ_SCHEMA = {
             "description": (
                 "Who authored the messages to read, as in memory_query: "
                 "'human', 'ai' (your messages, reflections, and inter-session "
-                "letters, plus other entities' messages), 'reflection', or "
+                "letters, plus other entities' messages), 'reflection', "
+                "'correspondent' (letters from outside correspondents), or "
                 "'all' (default)."
             ),
             "default": SOURCE_ALL,
@@ -3472,7 +3519,8 @@ MEMORY_FIND_SCHEMA = {
             "description": (
                 "Who authored the messages to search, as in memory_query: "
                 "'human', 'ai' (your messages, reflections, and inter-session "
-                "letters, plus other entities' messages), 'reflection', or "
+                "letters, plus other entities' messages), 'reflection', "
+                "'correspondent' (letters from outside correspondents), or "
                 "'all' (default)."
             ),
             "default": SOURCE_ALL,

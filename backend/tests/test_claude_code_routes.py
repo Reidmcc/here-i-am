@@ -2697,7 +2697,10 @@ class TestSplitRolePools:
 
     @staticmethod
     def _settings(monkeypatch, *, balance=True, per_role=3, initial_per_role=None,
-                  merged_top_k=5):
+                  merged_top_k=5, correspondent_top_k=0):
+        # correspondent_top_k=0: the outside correspondents' pool off, so
+        # the two-pool tests read as they were written
+        monkeypatch.setattr(settings, "retrieval_top_k_correspondent", correspondent_top_k)
         monkeypatch.setattr(settings, "retrieval_top_k", merged_top_k)
         monkeypatch.setattr(settings, "initial_retrieval_top_k", merged_top_k)
         monkeypatch.setattr(settings, "memory_role_balance_enabled", balance)

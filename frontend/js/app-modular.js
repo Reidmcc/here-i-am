@@ -1153,12 +1153,26 @@ class App {
                 options.speakerLabel = `From sibling session "${msg.sibling_session}"`;
             }
 
+            // Letters exchanged with an outside correspondent (an AI entity
+            // who lives outside this house): theirs arrive with a role of
+            // their own, the entity's are assistant rows addressed to them.
+            // Both are labelled with whose letter it is and its channel; a
+            // letter from them is drawn on the AI side, never as the human's.
+            let displayRole = msg.role;
+            if (msg.correspondent) {
+                const through = msg.correspondent_channel ? `, through ${msg.correspondent_channel}` : '';
+                options.speakerLabel = msg.role === 'correspondent'
+                    ? `Letter from ${msg.correspondent}${through}`
+                    : `Letter to ${msg.correspondent}${through}`;
+                displayRole = 'assistant';
+            }
+
             // Only add actions to the latest assistant message
             if (msg.role === 'assistant' && msg.id === latestAssistantId) {
                 options.isLatestAssistant = true;
             }
 
-            addMessage(msg.role, msg.content, options);
+            addMessage(displayRole, msg.content, options);
         });
 
         scrollToBottom();

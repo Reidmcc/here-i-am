@@ -19,6 +19,7 @@ from app.config import settings
 from app.services.local_time import to_local
 from app.services.memory_service import (
     ROLE_FILTER_AI,
+    ROLE_FILTER_CORRESPONDENT,
     ROLE_FILTER_HUMAN,
     role_matches_filter,
 )
@@ -193,10 +194,19 @@ def drop_in_context_reflections(
 # on, the human's words and the entity's words are searched and ranked as
 # two separate pools and each contributes its own top N; off, one merged
 # pool cut at top_k. Pool names double as search_memories role filters.
+# Letters from outside correspondents are a third pool beside the two, so
+# they neither crowd the human's words nor count as the entity's own
+# (settings.retrieval_top_k_correspondent).
 POOL_ALL = "all"
 POOL_HUMAN = ROLE_FILTER_HUMAN
 POOL_AI = ROLE_FILTER_AI
-_POOL_ROLE_FILTERS = {POOL_ALL: None, POOL_HUMAN: ROLE_FILTER_HUMAN, POOL_AI: ROLE_FILTER_AI}
+POOL_CORRESPONDENT = ROLE_FILTER_CORRESPONDENT
+_POOL_ROLE_FILTERS = {
+    POOL_ALL: None,
+    POOL_HUMAN: ROLE_FILTER_HUMAN,
+    POOL_AI: ROLE_FILTER_AI,
+    POOL_CORRESPONDENT: ROLE_FILTER_CORRESPONDENT,
+}
 
 
 def retrieval_top_k_by_pool(
@@ -204,16 +214,22 @@ def retrieval_top_k_by_pool(
     *,
     merged_top_k: int,
     per_role_top_k: int,
+    correspondent_top_k: int = 0,
 ) -> Dict[str, int]:
     """
     How many memories each candidate pool contributes to a retrieval.
 
     Role balance on: the human pool and the entity pool each give
-    per_role_top_k (the *_retrieval_top_k_per_role settings). Off: the
-    single merged pool gives merged_top_k (the *_retrieval_top_k settings).
+    per_role_top_k (the *_retrieval_top_k_per_role settings), and the
+    outside correspondents' pool gives correspondent_top_k when it is above
+    zero (settings.retrieval_top_k_correspondent). Off: the single merged
+    pool gives merged_top_k (the *_retrieval_top_k settings).
     """
     if split_by_role:
-        return {POOL_HUMAN: per_role_top_k, POOL_AI: per_role_top_k}
+        pools = {POOL_HUMAN: per_role_top_k, POOL_AI: per_role_top_k}
+        if correspondent_top_k > 0:
+            pools[POOL_CORRESPONDENT] = correspondent_top_k
+        return pools
     return {POOL_ALL: merged_top_k}
 
 
@@ -225,6 +241,7 @@ async def search_candidate_pools(
     fetch_k: int,
     split_by_role: bool,
     log_prefix: str = "[MEMORY]",
+    correspondent_pool: bool = False,
     **search_kwargs: Any,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
@@ -243,6 +260,8 @@ async def search_candidate_pools(
     is what keeps the human pool topical instead of returning the human's
     other terse turns. Without the split there is one merged pool queried
     by both texts (two searches, the pre-#335 shape minus the role swap).
+    correspondent_pool (with split_by_role) adds the third pool, letters
+    from outside correspondents, fed by both queries like the other two.
 
     Within a pool a hit returned by both queries keeps its higher score;
     every hit is tagged "_source" ("user" / "assistant" / "both") and
@@ -255,7 +274,10 @@ async def search_candidate_pools(
         for source, query in (("user", user_query), ("assistant", assistant_query))
         if query
     ]
-    pools = [POOL_HUMAN, POOL_AI] if split_by_role else [POOL_ALL]
+    if split_by_role:
+        pools = [POOL_HUMAN, POOL_AI] + ([POOL_CORRESPONDENT] if correspondent_pool else [])
+    else:
+        pools = [POOL_ALL]
     plan = [(pool, source, query) for pool in pools for source, query in queries]
 
     results = await asyncio.gather(*[

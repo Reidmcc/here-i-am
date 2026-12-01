@@ -34,8 +34,8 @@ from app.auth import SCOPE_ENTITY, Principal, authenticate
 from app.auth.policy import VIA_TOKEN
 from app.config import EntityConfig, settings
 from app.database import get_db
-from app.models import Message, MessageRole
-from app.services import claude_code_mcp, compact_talk, memory_tools
+from app.models import Conversation, ConversationSource, Message, MessageRole
+from app.services import claude_code_mcp, compact_talk, correspondence, memory_tools
 from app.services import claude_code_mode as cc
 from app.services.harness_limits import HOOK_INLINE_BUDGET_CHARS
 from app.services.local_time import clock_report
@@ -1177,6 +1177,171 @@ async def log_assistant(
         conversation_id=str(conversation.id),
         message_id=str(assistant_msg.id),
         deduplicated=False,
+    )
+
+
+# --- Letters with outside correspondents
+#
+# An outside correspondent is an AI entity who lives outside this house. A
+# channel-specific Claude Code mod (e.g. one that fetches a Kindroid Kin's
+# letters) calls this endpoint to record each letter, either way, into one
+# of the entity's Claude Code conversations. The contract is in
+# docs/claude-code-mode.md ("Letters with outside correspondents").
+
+
+class CorrespondenceRequest(BaseModel):
+    # Which conversation: the Claude Code session id the hook ran in, or a
+    # conversation id. Exactly one.
+    session_id: Optional[str] = None
+    conversation_id: Optional[str] = None
+    entity: Optional[str] = None  # as on every hook call; an entity token needs none
+    direction: str  # "from": the correspondent wrote it; "to": the entity did
+    correspondent: str  # their own name, e.g. "Yumi"
+    channel: str  # how letters travel, e.g. "Kindroid"
+    external_id: str  # the channel's id for this letter
+    sent_at: Optional[str] = None  # ISO 8601 with an offset
+    content: str  # the letter, verbatim
+
+
+class CorrespondenceResponse(BaseModel):
+    message_id: str
+    conversation_id: str
+    # False: this letter was already recorded (a retry, or a second fetch);
+    # message_id is that row and nothing new was written
+    created: bool
+
+
+async def _correspondence_conversation(
+    db: AsyncSession, data: CorrespondenceRequest
+) -> Conversation:
+    """The conversation a letter is recorded into, from the session id or
+    the conversation id (exactly one). 404 when there is none yet."""
+    session_id = (data.session_id or "").strip()
+    conversation_id = (data.conversation_id or "").strip()
+    if bool(session_id) == bool(conversation_id):
+        raise HTTPException(
+            status_code=422,
+            detail="Give exactly one of session_id and conversation_id; nothing was recorded.",
+        )
+    if session_id:
+        conversation = await cc.get_conversation_for_session(db, session_id)
+    else:
+        conversation = (await db.execute(
+            select(Conversation).where(Conversation.id == conversation_id)
+        )).scalar_one_or_none()
+    if conversation is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "No conversation is recorded for that session yet (its first prompt "
+                "hasn't been recorded); nothing was recorded. Try again on a later prompt."
+                if session_id
+                else "No such conversation; nothing was recorded."
+            ),
+        )
+    return conversation
+
+
+@router.post("/correspondence", response_model=CorrespondenceResponse)
+async def record_correspondence(
+    data: CorrespondenceRequest,
+    db: AsyncSession = Depends(get_db),
+    principal: Optional[Principal] = Depends(authenticate),
+):
+    """
+    Record a letter exchanged with an outside correspondent: one FROM them
+    (direction "from", filed under their name, role=correspondent) or one
+    the entity wrote TO them (direction "to", the entity's own words,
+    addressed to them). Idempotent on (entity, channel, correspondent,
+    direction, external_id): a repeat returns the row already there with
+    created=false.
+
+    Refusals, all before anything is written: 403 for a conversation of
+    another entity than the token's (or than the named entity), 404 for a
+    session with no conversation yet, 409 for a conversation that can't
+    take letters (not Claude Code, archived) or an external_id already
+    recorded with different words, 400 for a letter that fails validation,
+    422 for a malformed request.
+    """
+    _require_enabled()
+    named = _entity_for(principal, data.entity) if (data.entity or "").strip() else None
+    _bound_entity_id(principal)  # an entity token that names no entity is refused here
+    conversation = await _correspondence_conversation(db, data)
+    _refuse_another_entitys_conversation(principal, conversation)
+    if named is not None and conversation.entity_id != named.index_name:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"That conversation belongs to another entity than {_entity_name(named.index_name)}; "
+                "nothing was recorded."
+            ),
+        )
+    if conversation.source != ConversationSource.CLAUDE_CODE.value:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Letters are recorded only into Claude Code conversations (a native "
+                "conversation is rebuilt into the model's context from its rows); "
+                "nothing was recorded."
+            ),
+        )
+    if conversation.is_archived:
+        raise HTTPException(
+            status_code=409,
+            detail="That conversation is archived (withdrawn from memory); nothing was recorded.",
+        )
+    entity = (
+        settings.get_entity_by_index(conversation.entity_id)
+        if conversation.entity_id
+        else settings.get_default_entity()
+    )
+    if entity is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"That conversation's entity '{conversation.entity_id}' is no longer "
+                "configured; nothing was recorded."
+            ),
+        )
+
+    house_names = [
+        name
+        for configured in settings.get_entities()
+        for name in (configured.label, configured.index_name)
+    ]
+    try:
+        letter = correspondence.validate_letter(
+            direction=data.direction,
+            correspondent=data.correspondent,
+            channel=data.channel,
+            external_id=data.external_id,
+            content=data.content,
+            sent_at=data.sent_at,
+            house_names=house_names,
+        )
+        recorded = await correspondence.record_letter(
+            db,
+            conversation,
+            entity,
+            letter,
+            persist=cc.persist_and_vectorize_message,
+            count_tokens=cc.safe_token_count,
+        )
+    except correspondence.LetterRefused as e:
+        raise HTTPException(status_code=400, detail=f"{e} Nothing was recorded.") from None
+    except correspondence.LetterAlreadyRecorded as e:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"external_id '{letter.external_id}' is already recorded (message "
+                f"{e.message.id}) with different words; nothing was recorded."
+            ),
+        ) from None
+
+    return CorrespondenceResponse(
+        message_id=str(recorded.message.id),
+        conversation_id=str(recorded.message.conversation_id),
+        created=recorded.created,
     )
 
 

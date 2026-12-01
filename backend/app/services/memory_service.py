@@ -47,7 +47,12 @@ _ANCHOR_UNSET = object()
 VALID_STATUS_SETTERS = (STATUS_SET_BY_ENTITY, STATUS_SET_BY_RESEARCHER)
 
 # Only these roles are vectorized, so only they can be memories with a status
-MEMORY_ROLES = (MessageRole.HUMAN, MessageRole.ASSISTANT, MessageRole.REFLECTION)
+MEMORY_ROLES = (
+    MessageRole.HUMAN,
+    MessageRole.ASSISTANT,
+    MessageRole.REFLECTION,
+    MessageRole.CORRESPONDENT,
+)
 
 
 # Role filters accepted by search_memories. Memories carry a "role" metadata
@@ -60,7 +65,21 @@ MEMORY_ROLES = (MessageRole.HUMAN, MessageRole.ASSISTANT, MessageRole.REFLECTION
 ROLE_FILTER_HUMAN = "human"
 ROLE_FILTER_AI = "ai"
 ROLE_FILTER_REFLECTION = "reflection"
-VALID_ROLE_FILTERS = (ROLE_FILTER_HUMAN, ROLE_FILTER_AI, ROLE_FILTER_REFLECTION)
+# Letters from outside correspondents (AI entities who live outside this
+# house), stored role="correspondent". They are neither the human's words nor
+# the entity's, so "human" never matches them and "ai" leaves them out too:
+# "ai" means the entity's own words (and, in a multi-entity room, the other
+# entities of this house). Letters the entity WROTE to a correspondent are
+# its own words and stay in "ai".
+ROLE_FILTER_CORRESPONDENT = "correspondent"
+VALID_ROLE_FILTERS = (
+    ROLE_FILTER_HUMAN,
+    ROLE_FILTER_AI,
+    ROLE_FILTER_REFLECTION,
+    ROLE_FILTER_CORRESPONDENT,
+)
+# Roles the "ai" filter leaves out: the human's, and outside correspondents'
+NOT_AI_ROLES = (ROLE_FILTER_HUMAN, ROLE_FILTER_CORRESPONDENT)
 
 
 # Kinds of row the archive readers can leave out (issue #415), where a role
@@ -100,8 +119,11 @@ def role_matches_filter(role: Optional[str], role_filter: Optional[str]) -> bool
         return True
     if role_filter == ROLE_FILTER_REFLECTION:
         return role == ROLE_FILTER_REFLECTION
-    is_human = role == ROLE_FILTER_HUMAN
-    return is_human if role_filter == ROLE_FILTER_HUMAN else not is_human
+    if role_filter == ROLE_FILTER_CORRESPONDENT:
+        return role == ROLE_FILTER_CORRESPONDENT
+    if role_filter == ROLE_FILTER_HUMAN:
+        return role == ROLE_FILTER_HUMAN
+    return role not in NOT_AI_ROLES
 
 
 # The vector store's role metadata for each kind the readers can leave out
@@ -129,12 +151,13 @@ def _role_condition(
         return {"$eq": ROLE_FILTER_HUMAN}
     if role_filter == ROLE_FILTER_REFLECTION:
         return {"$eq": ROLE_FILTER_REFLECTION}
+    if role_filter == ROLE_FILTER_CORRESPONDENT:
+        return {"$eq": ROLE_FILTER_CORRESPONDENT}
     if role_filter == ROLE_FILTER_AI:
-        # Everything that isn't the human: "assistant", "reflection",
-        # and other entities' speaker labels
-        if exclude_roles:
-            return {"$nin": [ROLE_FILTER_HUMAN, *exclude_roles]}
-        return {"$ne": ROLE_FILTER_HUMAN}
+        # Everything that isn't the human or an outside correspondent:
+        # "assistant", "reflection", "sibling", and other entities' speaker
+        # labels
+        return {"$nin": [*NOT_AI_ROLES, *exclude_roles]}
     if exclude_roles:
         return {"$nin": list(exclude_roles)}
     return None
@@ -252,6 +275,7 @@ async def load_memory_links(
             "role": message.role.value,
             "speaker_entity_id": message.speaker_entity_id,
             "sibling_session": message.sibling_session,
+            "correspondent": message.correspondent,
             "state": state,
         }
 
@@ -343,7 +367,8 @@ async def check_link_target(
     and not released unless include_released says so. `revises` also
     requires the entity's OWN words — a reflection it saved or something
     it said: the entity's account of its own past is its to give, and the
-    human's words (or another entity's) are not its to mark wrong.
+    human's words (or another entity's, or an outside correspondent's
+    letter) are not its to mark wrong.
     `cites` takes anything in the experience; citing marks nothing.
     """
     short_id = str(message.id)[:8]
@@ -372,6 +397,13 @@ async def check_link_target(
             return None, (
                 f"Memory {short_id} is the human's words; revises marks only your "
                 "own memories (to point at what someone else said, use cites)."
+            )
+        if message.role == MessageRole.CORRESPONDENT:
+            who = message.correspondent or "an outside correspondent"
+            return None, (
+                f"Memory {short_id} is {who}'s words, a letter to you; revises "
+                "marks only your own memories (to point at what someone else "
+                "said, use cites)."
             )
         # A reflection names its author; so does an assistant row in a
         # multi-entity room. In a single-entity room the experience check
@@ -567,6 +599,7 @@ class MemoryService:
         model: Optional[str] = None,
         revises: Optional[List[str]] = None,
         cites: Optional[List[str]] = None,
+        correspondence: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """
         Store a message as a memory in the vector database.
@@ -592,6 +625,11 @@ class MemoryService:
                 it revises or cites (MemoryLink rows, issues #366/#368),
                 mirrored into metadata purely so restore-from-vectors can
                 recover the links. Retrieval never reads them from here.
+            correspondence: For a letter exchanged with an outside
+                correspondent, the row's correspondent columns
+                (correspondent, correspondent_channel,
+                correspondent_letter_id, correspondent_sent_at), mirrored
+                into metadata so restore-from-vectors can recover them.
 
         Returns True if successful, False otherwise.
         """
@@ -632,6 +670,9 @@ class MemoryService:
                 record["revises"] = [str(mid) for mid in revises]
             if cites:
                 record["cites"] = [str(mid) for mid in cites]
+            for key, value in (correspondence or {}).items():
+                if value:
+                    record[key] = value.isoformat() if isinstance(value, datetime) else str(value)
             await run_pinecone(
                 index.upsert_records,
                 namespace="",
@@ -1132,6 +1173,9 @@ class MemoryService:
                 # that authored this message, when it records a SendMessage
                 # delivery (None everywhere else) — rendered into role labels
                 "sibling_session": message.sibling_session,
+                # A letter exchanged with an outside correspondent: whose,
+                # and by which channel (None everywhere else)
+                **message.correspondence_fields(),
                 # Which model produced the message (None = not recorded).
                 # Carried for memory_query's opt-in include_model only —
                 # the marker renderer deliberately never reads it.
@@ -1686,8 +1730,10 @@ class MemoryService:
             return Message.role == MessageRole.HUMAN
         if role_filter == ROLE_FILTER_REFLECTION:
             return Message.role == MessageRole.REFLECTION
+        if role_filter == ROLE_FILTER_CORRESPONDENT:
+            return Message.role == MessageRole.CORRESPONDENT
         if role_filter == ROLE_FILTER_AI:
-            return Message.role != MessageRole.HUMAN
+            return Message.role.notin_((MessageRole.HUMAN, MessageRole.CORRESPONDENT))
         return Message.role.in_(MEMORY_ROLES)
 
     @staticmethod
@@ -1978,6 +2024,7 @@ class MemoryService:
             "status_set_at": message.status_set_at.isoformat() if message.status_set_at else None,
             "speaker_entity_id": message.speaker_entity_id,
             "sibling_session": message.sibling_session,
+            **message.correspondence_fields(),
             "source": conversation.source or "native",
             "model": message.model,
         }
@@ -2627,9 +2674,12 @@ class MemoryService:
         # An inter-session letter is recorded as an assistant row too
         # (sibling_session set) but is a delivery, not a turn this
         # conversation's session took — it never carried a first-turn notice
+        # A letter written to an outside correspondent is an assistant row
+        # too, recorded by a hook call rather than a turn, so it doesn't count
         spoke = and_(
             Message.role == MessageRole.ASSISTANT,
             Message.sibling_session.is_(None),
+            Message.correspondent.is_(None),
             or_(
                 Message.speaker_entity_id.is_(None),
                 Message.speaker_entity_id == entity_id,
@@ -2659,6 +2709,7 @@ class MemoryService:
                 starter.created_at < first_responses.c.responded_at,
                 or_(
                     starter.role == MessageRole.HUMAN,
+                    starter.role == MessageRole.CORRESPONDENT,
                     starter.sibling_session.isnot(None),
                 ),
             )
