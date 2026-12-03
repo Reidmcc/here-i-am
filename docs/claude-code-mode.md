@@ -1986,7 +1986,9 @@ backward read arrived (issue #351).
   ~967k line. Across that machine's transcripts it was 42 of 152, the
   first on 2026-10-24. Rooms on a loop of under an hour never go idle
   long enough to see it. The fix is `"idleCompaction": false` in the user
-  settings (`~/.claude/settings.json`). The cost is the cache: the first
+  settings (`~/.claude/settings.json`), at the top level, not inside
+  `env`, which holds only environment variables. A session reads it when
+  its process starts. The cost is the cache: the first
   prompt after an hour away writes the whole context to cache again,
   which idle compaction exists to avoid. Without the mod, nothing is put
   back after a compaction, and the default makes sense.
