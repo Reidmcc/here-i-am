@@ -1966,6 +1966,31 @@ backward read arrived (issue #351).
   `.claude/skills/<name>` plugin also loads, but only at plugin load
   (`/reload-plugins`), not when the folder appears.
 
+  **With the mod loaded, turn off idle compaction.** Claude Code
+  (measured in 2.1.330) compacts a session that has sat idle for about
+  an hour, whatever its window: before the 1-hour prompt cache expires it
+  writes a summary, and it swaps that summary in at the next prompt if
+  the context is at least 200k tokens
+  (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`). The informational line under
+  the summary says "Compacted using a summary written while you were
+  away", and the transcript's `compact_boundary` carries `precomputed:
+  true`. The setting is `idleCompaction`, on by default. The mod lets the
+  background summary through and runs at the swap, so the turn and the
+  talk both work. The trouble is what the talk costs: the mod puts back
+  up to a fifth of the auto-compaction line, about 190k tokens at 1M, so
+  a room with a long talk wakes from an idle compaction already over
+  idle compaction's 200k floor (one room's first request after the swap
+  was about 370k tokens). Its next hour away compacts it again, and each
+  compaction spends that fifth of the window putting the talk back. Measured 2026-12-02 in one workshop: 10 of its 11
+  compactions were idle ones, at 278k to 863k tokens, against one at the
+  ~967k line. Across that machine's transcripts it was 42 of 152, the
+  first on 2026-10-24. Rooms on a loop of under an hour never go idle
+  long enough to see it. The fix is `"idleCompaction": false` in the user
+  settings (`~/.claude/settings.json`). The cost is the cache: the first
+  prompt after an hour away writes the whole context to cache again,
+  which idle compaction exists to avoid. Without the mod, nothing is put
+  back after a compaction, and the default makes sense.
+
   **Measured.** On 2.1.288, with a probe mod and then the real one: the
   fork answered mid-compaction in 1.5 s, almost all from cache (190k
   read, 49 new); the ordering above; the stored shape above. Live test
