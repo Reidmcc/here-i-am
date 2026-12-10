@@ -365,6 +365,39 @@ class TestSearchCandidatePools:
         search.assert_not_awaited()
         assert pools == {POOL_HUMAN: [], POOL_AI: []}
 
+    async def test_backfill_excludes_in_view_and_collects_what_it_stepped_over(self):
+        seen = {"h1", "r1"}
+
+        async def search(query, top_k, role_filter=None, **kwargs):
+            # Stands in for search_memories' deepen_past_excluded
+            assert kwargs["exclude_ids"] == seen
+            assert kwargs["deepen_past_excluded"] is True
+            hits = [h for h in self.HITS if role_matches_filter(h.get("role"), role_filter)]
+            for hit in hits:
+                if hit["id"] in seen:
+                    kwargs["report"].setdefault("passed_over", {})[hit["id"]] = hit["role"]
+            return [dict(h) for h in hits if h["id"] not in seen]
+
+        passed_over = {}
+        pools = await search_candidate_pools(
+            AsyncMock(side_effect=search), "the prompt", "my last message",
+            fetch_k=10, split_by_role=True, exclude_ids=seen, passed_over=passed_over,
+        )
+        assert [h["id"] for h in pools[POOL_HUMAN]] == []
+        assert {h["id"] for h in pools[POOL_AI]} == {"a1", "s1", "u1"}
+        assert passed_over == {"h1": "human", "r1": "reflection"}
+
+    async def test_without_backfill_no_exclusion_is_passed(self):
+        search = self._search()
+        passed_over = {}
+        await search_candidate_pools(
+            search, "the prompt", None, fetch_k=10, split_by_role=False,
+            passed_over=passed_over,
+        )
+        kwargs = search.await_args.kwargs
+        assert "exclude_ids" not in kwargs and "deepen_past_excluded" not in kwargs
+        assert passed_over == {}
+
     async def test_duplicate_within_a_pool_keeps_the_higher_score_and_both_sources(self):
         search = self._search(hits_by_query={
             "the prompt": [{"id": "h1", "score": 0.5, "role": "human"},

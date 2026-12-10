@@ -75,6 +75,16 @@ describe('parsing the hooks rows', () => {
     expect(shownDate('2026-10-07 13:00 Eastern Daylight Time')).toBe('2026-10-07 13:00 Eastern Daylight Time')
   })
 
+  test('a similarity after the origin is its own field, in a block and a summary line', async () => {
+    const [card] = parseBlocks('[MEMORY eeee6666 from 2026-12-10 14:40 Eastern Standard Time - originally from human - via Claude Code - similarity 0.53]\n[sources: aaaa1111 (2026-08-24, you)]\nwords\n[/MEMORY]', 'context')
+    expect(card).toMatchObject({ via: 'via Claude Code', similarity: 0.53, marks: ['[sources: aaaa1111 (2026-08-24, you)]'], text: 'words' })
+    const [plain] = parseBlocks(BLOCK_B, 'context')
+    expect(plain?.via).toBe('via Claude Code')
+    expect(plain?.similarity).toBeUndefined()
+    const [line] = parseSummaries('- eeee6666 (2026-12-10 - originally from human - via Claude Code, similarity 0.41): the first line')
+    expect(line).toMatchObject({ id: 'eeee6666', via: 'via Claude Code', similarity: 0.41, text: 'the first line' })
+  })
+
   test('a zone written as an offset does not end the time early', async () => {
     // zoneinfo names some zones by their offset ("-03"), next to the " - " separators
     const [card] = parseBlocks('[MEMORY eeee5555 from 2026-08-24 13:31 -03 - originally from you - via Here I Am]\nwords\n[/MEMORY]', 'context')

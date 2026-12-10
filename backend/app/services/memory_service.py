@@ -699,6 +699,7 @@ class MemoryService:
         created_from: Optional[datetime] = None,
         created_to: Optional[datetime] = None,
         report: Optional[Dict[str, Any]] = None,
+        deepen_past_excluded: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Search for relevant memories using semantic similarity.
@@ -755,11 +756,24 @@ class MemoryService:
                 "examined" (candidates it returned) and "complete" (True when
                 every candidate above the similarity floor was examined, so
                 a short result speaks for the whole span above the floor);
-                and, on any search, "error" when the search failed, which
-                otherwise returns the same [] as a search that found nothing.
+                on any search, "passed_over" ({id: role}) for the
+                exclude_ids members that ranked above the floor ahead of the
+                last memory returned, the ones a search without exclude_ids
+                would have returned in their place; and "error" when the
+                search failed, which otherwise returns the same [] as a
+                search that found nothing.
+            deepen_past_excluded: Fill top_k with memories outside
+                exclude_ids even when many of the best matches are in it:
+                the fetch deepens (to MAX_BOUNDED_FETCH), as for a created
+                bound, until top_k remain, the candidates run below the
+                similarity floor, or Pinecone has no more. Without it the
+                fetch is top_k * 2 and the excluded simply leave fewer.
+                Used by Claude Code back-fill
+                (settings.claude_code_retrieval_backfill).
 
         Neither exclude_roles nor a created bound is part of the search
-        cache key, so passing either skips the cache, read and write.
+        cache key, so passing either skips the cache, read and write; a
+        deepened fetch skips it too.
 
         Returns:
             List of memory dicts with id, content, score, metadata
@@ -778,7 +792,10 @@ class MemoryService:
         role_filter = normalize_role_filter(role_filter)
         exclude_roles = tuple(dict.fromkeys(role for role in (exclude_roles or ()) if role))
         bounded = created_from is not None or created_to is not None
-        if bounded or exclude_roles:
+        # Both deepen the same way: a bound because it is checked after the
+        # search, deepen_past_excluded because exclude_ids is
+        deepen = bounded or (deepen_past_excluded and bool(exclude_ids))
+        if deepen or exclude_roles:
             use_cache = False
 
         # Normalize exclude_conversation_id to string for consistent comparison
@@ -871,11 +888,11 @@ class MemoryService:
                     hits, role_filter, exclude_roles,
                     exclude_conv_id_normalized, exclude_conversation_after,
                 )
-                if not bounded:
+                if not deepen:
                     break
 
-                # A date bound is checked here, after the search; deepen the
-                # fetch until enough of the candidates fall inside it
+                # A date bound and exclude_ids are checked here, after the
+                # search; deepen the fetch until enough candidates pass both
                 in_bound = [
                     mem for mem in all_memories
                     if created_within(mem.get("created_at"), created_from, created_to) is not False
@@ -922,6 +939,8 @@ class MemoryService:
 
                 if mem["id"] in exclude_ids:
                     logger.debug(f"SKIP (already retrieved): {mem['id'][:8]}...")
+                    if report is not None:
+                        report.setdefault("passed_over", {})[mem["id"]] = mem.get("role")
                     continue
 
                 logger.debug(f"INCLUDE: {mem['id'][:8]}... score={mem['score']:.3f}")

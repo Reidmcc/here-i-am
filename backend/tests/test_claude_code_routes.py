@@ -2649,6 +2649,102 @@ class TestInContextReflectionDedup:
         assert body["already_in_context"] == 0
 
 
+class TestRetrievalBackfill:
+    """settings.claude_code_retrieval_backfill: memories already linked into
+    this conversation are left out of the search, so the pull brings its
+    full top-k of new memories; the in-view ones it stepped over are
+    counted, and nothing in view holds a slot. Off, the search is asked
+    for no exclusion and the held-slot behaviour above is unchanged."""
+
+    base = TestInContextReflectionDedup
+
+    async def _retrieve(self, async_client, monkeypatch, ranked, linked, backfill):
+        monkeypatch.setattr(settings, "retrieval_top_k", 5)
+        monkeypatch.setattr(settings, "initial_retrieval_top_k", 5)
+        monkeypatch.setattr(settings, "memory_role_balance_enabled", False)
+        monkeypatch.setattr(settings, "claude_code_retrieval_backfill", backfill)
+        hits, full = self.base._pool(ranked)
+
+        async def search(query, top_k, exclude_ids=None, report=None, **kwargs):
+            # search_memories with deepen_past_excluded, in miniature
+            kept = []
+            for hit in hits:
+                if exclude_ids and hit["id"] in exclude_ids:
+                    if report is not None and len(kept) < top_k:
+                        report.setdefault("passed_over", {})[hit["id"]] = hit["role"]
+                    continue
+                kept.append(dict(hit))
+            return kept[:top_k]
+
+        with patch("app.services.claude_code_mode.memory_service") as mock_memory:
+            self.base._configure(mock_memory, hits, full, linked)
+            mock_memory.search_memories = AsyncMock(side_effect=search)
+            response = await async_client.post(
+                "/api/claude-code/retrieve",
+                json={"session_id": str(uuid.uuid4()), "prompt": "hello"},
+            )
+            retrieved = self.base._retrieved_ids(mock_memory)
+            search_kwargs = mock_memory.search_memories.await_args.kwargs
+        assert response.status_code == 200
+        return response.json(), retrieved, search_kwargs
+
+    RANKED = [
+        ("verb-1", "human"), ("verb-2", "assistant"), ("refl-1", "reflection"),
+        ("verb-3", "human"), ("verb-4", "assistant"), ("verb-5", "human"),
+        ("verb-6", "assistant"), ("verb-7", "human"),
+    ]
+
+    async def test_in_view_memories_are_stepped_over_and_counted(self, async_client, monkeypatch):
+        body, retrieved, search_kwargs = await self._retrieve(
+            async_client, monkeypatch, self.RANKED,
+            linked={"verb-1", "verb-2", "refl-1"}, backfill=True,
+        )
+        assert search_kwargs["exclude_ids"] == {"verb-1", "verb-2", "refl-1"}
+        assert search_kwargs["deepen_past_excluded"] is True
+        assert body["memories_retrieved"] == 5
+        assert retrieved == ["verb-3", "verb-4", "verb-5", "verb-6", "verb-7"]
+        assert body["retrieval_backfill"] is True
+        assert body["already_in_context"] == 0
+        assert body["in_context_passed_over"] == 2
+        assert body["in_context_reflections_skipped"] == 1
+
+    async def test_off_the_search_excludes_nothing(self, async_client, monkeypatch):
+        body, retrieved, search_kwargs = await self._retrieve(
+            async_client, monkeypatch, self.RANKED,
+            linked={"verb-1", "verb-2", "refl-1"}, backfill=False,
+        )
+        assert "exclude_ids" not in search_kwargs
+        assert "deepen_past_excluded" not in search_kwargs
+        # The reflection leaves before the cut; verb-1 and verb-2 hold slots
+        assert retrieved == ["verb-3", "verb-4", "verb-5"]
+        assert body["retrieval_backfill"] is False
+        assert body["already_in_context"] == 2
+        assert body["in_context_passed_over"] == 0
+        assert body["in_context_reflections_skipped"] == 1
+
+    async def test_everything_in_view_reports_zero_new(self, async_client, monkeypatch):
+        ranked = [("verb-1", "human"), ("refl-1", "reflection")]
+        body, retrieved, _ = await self._retrieve(
+            async_client, monkeypatch, ranked, linked={"verb-1", "refl-1"}, backfill=True,
+        )
+        assert retrieved == []
+        assert body["context"] == ""
+        assert body["in_context_passed_over"] == 1
+        assert body["in_context_reflections_skipped"] == 1
+
+    async def test_each_memory_header_carries_its_similarity(self, async_client, monkeypatch):
+        body, _, _ = await self._retrieve(
+            async_client, monkeypatch, [("verb-1", "human"), ("verb-2", "assistant")],
+            linked=set(), backfill=False,
+        )
+        # _pool scores 0.95, 0.94, ... best first
+        assert "- via Here I Am - similarity 0.95]" in body["context"]
+        assert "- via Here I Am - similarity 0.94]" in body["context"]
+        assert "via Here I Am, similarity 0.95): content of verb-1" in body["context_summary"]
+        assert "similarity 0.95]" in body["context_items"][0]["text"]
+        assert ", similarity 0.95)" in body["context_items"][0]["summary"]
+
+
 class TestSplitRolePools:
     """Issue #335, Claude Code pipeline: with role balance on, the human's
     words and the entity's are searched and ranked as separate pools, both

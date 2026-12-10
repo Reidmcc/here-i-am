@@ -91,7 +91,7 @@ async def test_retrieve_returns_header_and_one_item_per_memory_in_rank_order(
     assert items[0]["text"].startswith("[MEMORY mem-1 from 2026-09-01")
     assert "First line of the first memory." in items[0]["text"]
     assert items[0]["summary"] == (
-        "- mem-1 (2026-09-01 - originally from human - via Here I Am): "
+        "- mem-1 (2026-09-01 - originally from human - via Here I Am, similarity 0.90): "
         "First line of the first memory."
     )
     # The whole summary block is the same lines under a header

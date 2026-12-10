@@ -289,6 +289,12 @@ class RetrieveResponse(BaseModel):
     # Already-linked reflections the pull ranked highly and dropped from the
     # pool before the top-k cut, so they held no slot (issue #328)
     in_context_reflections_skipped: int = 0
+    # Back-fill (settings.claude_code_retrieval_backfill): whether it was on
+    # for this pull, and the verbatim memories in view that the search
+    # stepped over to fill the slots with new ones. With it on,
+    # already_in_context is 0: nothing in view holds a slot
+    retrieval_backfill: bool = False
+    in_context_passed_over: int = 0
     # Rooms registry: renames observed this turn / a loud write failure
     rooms_notice: str = ""
     rooms_error: str = ""
@@ -821,6 +827,8 @@ async def retrieve(
         retrieval_error=retrieval.error,
         already_in_context=retrieval.already_in_context,
         in_context_reflections_skipped=retrieval.in_context_reflections_skipped,
+        retrieval_backfill=retrieval.backfill,
+        in_context_passed_over=retrieval.in_context_passed_over,
         rooms_notice=rooms_notice,
         rooms_error=rooms_error,
         adoption_notice=adoption_text,

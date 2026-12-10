@@ -789,6 +789,33 @@ are never read — the extraction takes `text` blocks only.
   session doesn't fill with ever-weaker matches. Selected memories get
   `update_retrieval_count` (link + `times_retrieved`), so significance
   dynamics behave identically to native mode.
+- **Back-fill** (`CLAUDE_CODE_RETRIEVAL_BACKFILL`, default off; native mode
+  never back-fills). The held slot above has a cost: in a focused
+  conversation the best matches are soon all in view, and a pull brings
+  one new memory or none. On, the memories already linked here are left
+  out of the searches themselves (`search_candidate_pools`' `exclude_ids`),
+  and each search deepens past them (`search_memories`'
+  `deepen_past_excluded`, the same deepening a date bound uses, to
+  `MAX_BOUNDED_FETCH`) until it has its candidates, runs below the
+  similarity floor, or Pinecone runs out — so every pool's top N is new
+  whenever enough above the floor remains. What keeps this from the old
+  drift into ever-weaker matches is the floor (`SIMILARITY_THRESHOLD`,
+  0.4), and a compaction, after which what accumulated is no longer in
+  view. Back-filled memories are retrieved like any other, so their
+  `times_retrieved` rises with each pull that reaches them. The response
+  reports `retrieval_backfill`, and the in-view memories a search stepped
+  over as `in_context_passed_over` (verbatim; `already_in_context` is 0,
+  since nothing in view holds a slot) and `in_context_reflections_skipped`
+  (reflections, as before).
+- **Each retrieved memory's header ends with the similarity that surfaced
+  it** (`- similarity 0.53]`; the higher of its scores against the two
+  queries), and its summary line carries it too (`via Claude Code,
+  similarity 0.53)`), so the effect of back-fill, or of any retrieval
+  setting, can be read prompt by prompt. Claude Code only
+  (`memory_context.format_memory_similarity`): a native marker is
+  re-rendered from the database on reload, which doesn't keep the score,
+  and must stay byte-identical for the prompt cache. The memory pane mod
+  parses the field.
 - Dedup is DB-backed (`ConversationMemoryLink` via
   `get_retrieved_ids_for_conversation`) — there is no in-memory session, so
   dedup survives backend restarts. Links in `claude_code` conversations
@@ -1187,6 +1214,11 @@ keyed on that status (`empty_retrieval_stamp`), each with distinct text:
   is nonzero (`dedup_stamp`): `matched: 3 new (2 in-context reflections
   skipped; in-context verbatim held 0 slots).` — so the effect of issue
   #328 is visible from inside the session. Nothing suppressed, no line.
+  With back-fill on it says what the search stepped over instead:
+  `matched: 5 new (back-fill on: passed over 3 in-context verbatim matches
+  and 1 in-context reflection).`, and when nothing new cleared the floor,
+  `matched: 0 new (retrieval ran; back-fill on: passed over …; nothing
+  else above the floor).`
 - `[HERE I AM] No automatic retrieval ran for this prompt (wakeup tick); use
   memory_query if you need recall.` — the reason varies: `wakeup tick`
   (the hook knows it dropped the sentinel), `nothing to query, e.g. a bare
@@ -2146,6 +2178,7 @@ code; issue #397 has the plan and the measurements still to make.
 | `CLAUDE_CODE_MODE_ENABLED` | `false` | Gate for the `/api/claude-code` endpoints |
 | `CLAUDE_CODE_SESSION_REFLECTIONS_COUNT` | follows `RECENT_REFLECTIONS_COUNT` | Override for the recent reflections injected at session start (0 disables) |
 | `CLAUDE_CODE_POST_COMPACT_REFLECTIONS_COUNT` | `10` | Recent reflections re-injected after compaction (0 disables) |
+| `CLAUDE_CODE_RETRIEVAL_BACKFILL` | `false` | Automatic retrieval leaves memories already in view out of the search, so every pull brings its full top-k of new ones above the similarity floor (see "Back-fill") |
 | `CLAUDE_CODE_ROOMS_REGISTRY_ENABLED` | `true` | Keep `rooms.json` / `rooms.md` in the entity's private notes current from the hooks' live-session snapshots (needs `NOTES_ENABLED`; see "Rooms registry") |
 
 Hook-side environment (set in `.claude/settings.json` `env`, which the

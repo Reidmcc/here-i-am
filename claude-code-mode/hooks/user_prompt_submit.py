@@ -52,7 +52,11 @@ dropped from the candidate pool before the top-k cut and holds no slot,
 while an in-context verbatim match keeps its slot (no backfill). Whenever
 either count is nonzero the stamp carries both — on the matched: 0 line,
 or as one line after a printed block ("matched: 3 new (2 in-context
-reflections skipped; in-context verbatim held 0 slots)").
+reflections skipped; in-context verbatim held 0 slots)"). With back-fill
+on (the backend's CLAUDE_CODE_RETRIEVAL_BACKFILL, reported as
+retrieval_backfill) nothing in view holds a slot, and the stamp says what
+the search stepped over instead ("matched: 5 new (back-fill on: passed
+over 3 in-context verbatim matches and 1 in-context reflection)").
 
 Fail-soft, loudly: a failure still exits 0 with the prompt going through
 unmodified (never exits 2 — that would block the prompt), but prints a
@@ -424,8 +428,15 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
             f"backend predates this hook); {MEMORY_QUERY_HINT}"
         )
     if status == "ran":
-        already, reflections = dedup_counts(body)
-        if reflections > 0:
+        already, reflections, passed = dedup_counts(body)
+        if backfill_on(body):
+            if passed > 0 or reflections > 0:
+                return (
+                    "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
+                    f"{dedup_detail(already, reflections, True, passed)}; "
+                    "nothing else above the floor)."
+                )
+        elif reflections > 0:
             return (
                 "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
                 f"{dedup_detail(already, reflections)})."
@@ -466,24 +477,41 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
 
 
 def dedup_counts(body: dict) -> tuple:
-    """(verbatim matches that held a slot, reflections skipped before the cut)."""
+    """(verbatim matches that held a slot, reflections skipped before the
+    cut, verbatim matches back-fill passed over)."""
     counts = []
-    for key in ("already_in_context", "in_context_reflections_skipped"):
+    for key in (
+        "already_in_context", "in_context_reflections_skipped", "in_context_passed_over",
+    ):
         try:
             counts.append(int(body.get(key) or 0))
         except (TypeError, ValueError):
             counts.append(0)
-    return counts[0], counts[1]
+    return counts[0], counts[1], counts[2]
 
 
-def dedup_detail(already: int, reflections: int) -> str:
+def backfill_on(body: dict) -> bool:
+    """Whether the backend back-filled this pull (CLAUDE_CODE_RETRIEVAL_BACKFILL)."""
+    return body.get("retrieval_backfill") is True
+
+
+def dedup_detail(
+    already: int, reflections: int, backfill: bool = False, passed: int = 0
+) -> str:
     """
-    The two dedup counts side by side (issue #328): in-context reflections
+    The dedup counts side by side (issue #328): in-context reflections
     are dropped from the candidate pool before the top-k cut, so they cost
     nothing; in-context verbatim matches keep their slot, so the pull does
-    not back-fill with weaker matches.
+    not back-fill with weaker matches. With back-fill on, nothing in view
+    holds a slot: the counts are what the search stepped over to fill them.
     """
     reflection_word = "reflection" if reflections == 1 else "reflections"
+    if backfill:
+        match_word = "match" if passed == 1 else "matches"
+        return (
+            f"back-fill on: passed over {passed} in-context verbatim {match_word} "
+            f"and {reflections} in-context {reflection_word}"
+        )
     slot_word = "slot" if already == 1 else "slots"
     return (
         f"{reflections} in-context {reflection_word} skipped; "
@@ -496,8 +524,9 @@ def dedup_stamp(body: dict) -> str:
     One line after a printed memory block saying what the dedup did, so the
     effect of issue #328 is visible; empty when nothing was suppressed.
     """
-    already, reflections = dedup_counts(body)
-    if already <= 0 and reflections <= 0:
+    already, reflections, passed = dedup_counts(body)
+    backfill = backfill_on(body)
+    if already <= 0 and reflections <= 0 and passed <= 0:
         return ""
     try:
         matched = int(body.get("memories_retrieved") or 0)
@@ -505,7 +534,7 @@ def dedup_stamp(body: dict) -> str:
         matched = 0
     return (
         f"[HERE I AM MEMORY RETRIEVAL] matched: {matched} new "
-        f"({dedup_detail(already, reflections)})."
+        f"({dedup_detail(already, reflections, backfill, passed)})."
     )
 
 

@@ -600,3 +600,86 @@ class TestSearchDateBound:
         assert index.search.call_count == 1
         assert len(results) == 2
         cache.set_search_results.assert_called_once()
+
+
+class TestSearchDeepensPastExcluded:
+    """Claude Code back-fill (settings.claude_code_retrieval_backfill):
+    deepen_past_excluded fills top_k with memories outside exclude_ids,
+    deepening the fetch past them the way a date bound does, and reports
+    the excluded ones it stepped over."""
+
+    @staticmethod
+    def _ranked(k, in_view=6):
+        # The nearest six are in view; new ones rank below them
+        out = [_hit(f"seen-{i}", 0.9 - 0.01 * i) for i in range(min(k, in_view))]
+        out += [_hit(f"new-{i}", 0.7 - 0.001 * i) for i in range(k - len(out))]
+        return out
+
+    @pytest.mark.asyncio
+    async def test_fills_top_k_past_the_excluded(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, cache = _service(index)
+        seen = {f"seen-{i}" for i in range(6)}
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids=seen, deepen_past_excluded=True, report=report,
+        )
+
+        depths = [c.kwargs["query"]["top_k"] for c in index.search.call_args_list]
+        assert depths == [4, 16]
+        assert [r["id"] for r in results] == ["new-0", "new-1"]
+        assert set(report["passed_over"]) == seen
+        assert report["passed_over"]["seen-0"] == "assistant"
+        # A deepened fetch is not what the cache keys on
+        cache.get_search_results.assert_not_called()
+        cache.set_search_results.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_it_the_excluded_leave_fewer(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, _ = _service(index)
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids={f"seen-{i}" for i in range(6)}, report=report,
+        )
+
+        assert index.search.call_count == 1
+        assert results == []
+        assert len(report["passed_over"]) == 4  # the fetch held four, all seen
+
+    @pytest.mark.asyncio
+    async def test_stops_at_the_floor(self, pinecone_settings):
+        # Everything above the floor is in view: one fetch, nothing back
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(lambda k: [
+            _hit("seen-0", 0.9), _hit("seen-1", 0.8), _hit("faint", 0.2),
+        ]))
+        service, _ = _service(index)
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids={"seen-0", "seen-1"},
+            deepen_past_excluded=True, report=report,
+        )
+
+        assert results == []
+        assert index.search.call_count == 1
+        assert set(report["passed_over"]) == {"seen-0", "seen-1"}
+
+    @pytest.mark.asyncio
+    async def test_nothing_excluded_is_the_plain_search(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, cache = _service(index)
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids=set(), deepen_past_excluded=True,
+        )
+
+        assert index.search.call_count == 1
+        assert [r["id"] for r in results] == ["seen-0", "seen-1"]
+        cache.get_search_results.assert_called_once()

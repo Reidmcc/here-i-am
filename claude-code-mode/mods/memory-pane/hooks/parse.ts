@@ -9,14 +9,16 @@
 import type { Entry, MemoryCard, MemoryWhere, ReadSpan, SpillFile } from '../types'
 
 // [MEMORY <id> from <created_at> - <role label> - via <origin>]
-// (memory_context.build_memory_message). The time is local with its zone,
+// (memory_context.format_memory_as_context_message), with " - similarity
+// 0.53" after the origin when automatic retrieval in a Claude Code session
+// surfaced it (format_memory_similarity). The time is local with its zone,
 // "2026-08-24 16:29 EDT" (a zone name may be several words), and in rows
 // written before that a bare ISO stamp, "2026-08-24T20:29:42.953550": both
 // end at the first " - ". The role label can hold " - " in a
 // multi-entity room, so the origin is anchored at the end instead. The close
 // counts only in the shape the backend writes it, alone at the start of its
 // line: a memory that quotes the marker mid-line (a94e68cc does) is not cut.
-const BLOCK = /\[MEMORY ([0-9a-f]{6,}) from ([^\]\r\n]+?) - (.+?) - (via [^\]\r\n]+)\]\r?\n([\s\S]*?)\r?\n\[\/MEMORY\][ \t]*(?=\r?\n|$)/g
+const BLOCK = /\[MEMORY ([0-9a-f]{6,}) from ([^\]\r\n]+?) - (.+?) - (via [^\]\r\n]+?)(?: - similarity (\d+\.\d+))?\]\r?\n([\s\S]*?)\r?\n\[\/MEMORY\][ \t]*(?=\r?\n|$)/g
 // A header where the backend writes one: at the start of a line (in a
 // wrapped row, right after the harness's "hook success: " prefix)
 const HEADER = /(?:^|hook success: )\[MEMORY ([0-9a-f]{6,}) from /gm
@@ -24,9 +26,9 @@ const HEADER = /(?:^|hook success: )\[MEMORY ([0-9a-f]{6,}) from /gm
 // block's edges may be wrong (a memory quoting a whole block)
 const EDGE_IN_TEXT = /^(?:\[MEMORY [0-9a-f]{6,} from |\[\/MEMORY\][ \t]*$)/m
 
-// - <id> (<date> - <role label> - via <origin>): <first line>
+// - <id> (<date> - <role label> - via <origin>[, similarity 0.53]): <first line>
 // (claude_code_mode.render_retrieval_summary_line)
-const SUMMARY = /^- ([0-9a-f]{8}) \((\d{4}-\d{2}-\d{2}) - (.+?) - (via [^)]+)\): (.*?)\r?$/gm
+const SUMMARY = /^- ([0-9a-f]{8}) \((\d{4}-\d{2}-\d{2}) - (.+?) - (via [^)]+?)(?:, similarity (\d+\.\d+))?\): (.*?)\r?$/gm
 
 // Link marker lines sit directly under a header (memory_context.format_memory_link_lines)
 const MARK = /^\[(?:revises|sources:|later |cited by|source withdrawn)[^\]]*\]$/
@@ -61,6 +63,12 @@ function g(m: RegExpMatchArray, i: number): string {
   return m[i] ?? ''
 }
 
+// The similarity group of a header or summary line, when it was printed
+function similarityOf(m: RegExpMatchArray, i: number): { similarity?: number } {
+  const value = m[i]
+  return value === undefined ? {} : { similarity: Number(value) }
+}
+
 function splitMarks(body: string): { marks: string[]; text: string } {
   const lines = body.split(/\r?\n/)
   const marks: string[] = []
@@ -82,8 +90,10 @@ function newlines(text: string): number {
 export function parseBlocks(text: string, where: MemoryWhere, file?: string): MemoryCard[] {
   const cards: MemoryCard[] = []
   for (const m of text.matchAll(BLOCK)) {
-    const { marks, text: body } = splitMarks(g(m, 5))
-    const card: MemoryCard = { id: g(m, 1), date: g(m, 2), from: g(m, 3), via: g(m, 4), marks, text: body, where }
+    const { marks, text: body } = splitMarks(g(m, 6))
+    const card: MemoryCard = {
+      id: g(m, 1), date: g(m, 2), from: g(m, 3), via: g(m, 4), ...similarityOf(m, 5), marks, text: body, where,
+    }
     if (file !== undefined) {
       const first = newlines(text.slice(0, m.index ?? 0)) + 1
       Object.assign(card, { file, lines: [first, first + newlines(m[0])] })
@@ -105,7 +115,8 @@ export function countHeaders(text: string): number {
 
 export function parseSummaries(text: string): MemoryCard[] {
   return [...text.matchAll(SUMMARY)].map(m => ({
-    id: g(m, 1), date: g(m, 2), from: g(m, 3), via: g(m, 4), marks: [], text: g(m, 5), where: 'summary' as const,
+    id: g(m, 1), date: g(m, 2), from: g(m, 3), via: g(m, 4), ...similarityOf(m, 5),
+    marks: [], text: g(m, 6), where: 'summary' as const,
   }))
 }
 

@@ -242,6 +242,8 @@ async def search_candidate_pools(
     split_by_role: bool,
     log_prefix: str = "[MEMORY]",
     correspondent_pool: bool = False,
+    exclude_ids: Optional[Set[str]] = None,
+    passed_over: Optional[Dict[str, Optional[str]]] = None,
     **search_kwargs: Any,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
@@ -268,6 +270,16 @@ async def search_candidate_pools(
     "_pool". A hit is admitted to a pool only if its role satisfies the
     pool's filter — the Pinecone-side filter already guarantees this, so in
     production the check is a no-op backstop. The searches run concurrently.
+
+    exclude_ids is back-fill (settings.claude_code_retrieval_backfill): the
+    memories already in view are left out of every search, which deepens
+    past them (search_memories' deepen_past_excluded), so each pool's top N
+    is drawn from memories not yet in view. Without it (None, the default)
+    in-view memories come back as candidates and the caller decides what
+    they cost. passed_over, when given, is filled with the excluded
+    memories some search ranked ahead of what it returned ({id: role}),
+    so the caller can say how many in-view memories the back-fill stepped
+    over.
     """
     queries = [
         (source, query)
@@ -280,15 +292,28 @@ async def search_candidate_pools(
         pools = [POOL_ALL]
     plan = [(pool, source, query) for pool in pools for source, query in queries]
 
+    reports: List[Dict[str, Any]] = [{} for _ in plan]
+    backfill_kwargs: List[Dict[str, Any]] = [
+        (
+            {"exclude_ids": exclude_ids, "deepen_past_excluded": True, "report": report}
+            if exclude_ids is not None
+            else {}
+        )
+        for report in reports
+    ]
     results = await asyncio.gather(*[
         search_memories(
             query=query,
             top_k=fetch_k,
             role_filter=_POOL_ROLE_FILTERS[pool],
+            **backfill_kwargs[i],
             **search_kwargs,
         )
-        for pool, _source, query in plan
+        for i, (pool, _source, query) in enumerate(plan)
     ])
+    if passed_over is not None:
+        for report in reports:
+            passed_over.update(report.get("passed_over") or {})
 
     best_by_pool: Dict[str, Dict[str, Dict[str, Any]]] = {pool: {} for pool in pools}
     sources_by_pool: Dict[str, Dict[str, Set[str]]] = {pool: {} for pool in pools}
