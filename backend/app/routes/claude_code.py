@@ -290,8 +290,9 @@ class RetrieveResponse(BaseModel):
     # pool before the top-k cut, so they held no slot (issue #328)
     in_context_reflections_skipped: int = 0
     # Back-fill (settings.claude_code_retrieval_backfill): whether it was on
-    # for this pull, and the verbatim memories in view that the search
-    # stepped over to fill the slots with new ones. With it on,
+    # for this pull, and the verbatim memories in view that it stepped over
+    # and that would have held a slot with it off (so the count reads beside
+    # already_in_context from a pull without it). With it on,
     # already_in_context is 0: nothing in view holds a slot
     retrieval_backfill: bool = False
     in_context_passed_over: int = 0

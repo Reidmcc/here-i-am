@@ -80,6 +80,7 @@ from app.services.rooms_registry import (
 from app.services.session_helpers import (
     POOL_CORRESPONDENT,
     calculate_significance,
+    count_backfill_passed_over,
     retrieval_top_k_by_pool,
     search_candidate_pools,
     select_top_by_pool,
@@ -117,10 +118,11 @@ class RetrievalResult:
     held no slot (issue #328).
 
     With back-fill on (settings.claude_code_retrieval_backfill) nothing in
-    view holds a slot: already_in_context is 0, the verbatim memories in
-    view that the searches stepped over are in_context_passed_over, the
-    reflections stepped over are in_context_reflections_skipped as before,
-    and backfill says which reading applies.
+    view holds a slot: already_in_context is 0, in_context_passed_over
+    counts the in-view verbatim memories that would have held a slot with
+    it off (count_backfill_passed_over), the reflections stepped over are
+    in_context_reflections_skipped as before, and backfill says which
+    reading applies. So the two settings' stamps read side by side.
     """
     status: str
     context: str = ""
@@ -2145,9 +2147,11 @@ async def retrieve_for_prompt(
 
     # Back-fill: what is already in view is left out of the searches, which
     # deepen past it, so every pool's top N is new. passed_over collects the
-    # in-view memories they stepped over, for the hook's count
+    # in-view memories they stepped over, for the hook's count. A failed
+    # search raises (CandidateSearchError), so it is reported as a failed
+    # retrieval, never as "nothing new"
     backfill = settings.claude_code_retrieval_backfill
-    passed_over: Dict[str, Optional[str]] = {}
+    passed_over: Dict[str, Dict[str, Any]] = {}
     candidate_pools = await search_candidate_pools(
         memory_service.search_memories,
         prompt,
@@ -2162,17 +2166,6 @@ async def retrieve_for_prompt(
         exclude_conversation_after=conversation.last_compacted_at,
         entity_id=entity_index,
     )
-    passed_over_reflections = sum(
-        1 for role in passed_over.values() if role == "reflection"
-    )
-    passed_over_verbatim = len(passed_over) - passed_over_reflections
-    if backfill:
-        logger.info(
-            f"[CC MODE] Back-fill on: {len(already_retrieved)} memories in view "
-            f"left out of the search; {passed_over_verbatim} verbatim and "
-            f"{passed_over_reflections} reflections among them ranked above "
-            f"what came back"
-        )
     candidates = [c for pool in candidate_pools.values() for c in pool]
 
     # Enrich with full content and significance
@@ -2220,6 +2213,19 @@ async def retrieve_for_prompt(
             })
         except Exception as e:
             logger.error(f"[CC MODE] Error processing candidate {candidate.get('id')}: {e}")
+
+    # What back-fill stepped over, counted as the setting off would have
+    # reported it (verbatim that would have held a slot; reflections)
+    passed_over_verbatim, passed_over_reflections = count_backfill_passed_over(
+        passed_over, enriched, top_k_by_pool
+    )
+    if backfill:
+        logger.info(
+            f"[CC MODE] Back-fill on: {len(already_retrieved)} memories in view "
+            f"left out of the search; {len(passed_over)} of them ranked above "
+            f"what came back; {passed_over_verbatim} verbatim would have held "
+            f"a slot, {passed_over_reflections} reflections stepped over"
+        )
 
     # Rank each pool and cut it at its top N. Already-linked reflections
     # leave the pool before the cut, so they hold no slot and the

@@ -2658,7 +2658,7 @@ class TestRetrievalBackfill:
 
     base = TestInContextReflectionDedup
 
-    async def _retrieve(self, async_client, monkeypatch, ranked, linked, backfill):
+    async def _retrieve(self, async_client, monkeypatch, ranked, linked, backfill, fail=False):
         monkeypatch.setattr(settings, "retrieval_top_k", 5)
         monkeypatch.setattr(settings, "initial_retrieval_top_k", 5)
         monkeypatch.setattr(settings, "memory_role_balance_enabled", False)
@@ -2667,11 +2667,16 @@ class TestRetrievalBackfill:
 
         async def search(query, top_k, exclude_ids=None, report=None, **kwargs):
             # search_memories with deepen_past_excluded, in miniature
+            if fail and report is not None:
+                report["error"] = "pinecone is down"
+                return []
             kept = []
             for hit in hits:
                 if exclude_ids and hit["id"] in exclude_ids:
                     if report is not None and len(kept) < top_k:
-                        report.setdefault("passed_over", {})[hit["id"]] = hit["role"]
+                        report.setdefault("passed_over", {})[hit["id"]] = {
+                            "role": hit["role"], "score": hit["score"],
+                        }
                     continue
                 kept.append(dict(hit))
             return kept[:top_k]
@@ -2685,7 +2690,7 @@ class TestRetrievalBackfill:
             )
             retrieved = self.base._retrieved_ids(mock_memory)
             search_kwargs = mock_memory.search_memories.await_args.kwargs
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
         return response.json(), retrieved, search_kwargs
 
     RANKED = [
@@ -2731,6 +2736,15 @@ class TestRetrievalBackfill:
         assert body["context"] == ""
         assert body["in_context_passed_over"] == 1
         assert body["in_context_reflections_skipped"] == 1
+
+    async def test_a_failed_search_is_reported_failed_not_zero(self, async_client, monkeypatch):
+        body, retrieved, _ = await self._retrieve(
+            async_client, monkeypatch, self.RANKED,
+            linked={"verb-1"}, backfill=True, fail=True,
+        )
+        assert retrieved == []
+        assert body["retrieval_status"] == "failed"
+        assert "pinecone is down" in body["retrieval_error"]
 
     async def test_each_memory_header_carries_its_similarity(self, async_client, monkeypatch):
         body, _, _ = await self._retrieve(

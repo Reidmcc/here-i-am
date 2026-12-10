@@ -756,10 +756,10 @@ class MemoryService:
                 "examined" (candidates it returned) and "complete" (True when
                 every candidate above the similarity floor was examined, so
                 a short result speaks for the whole span above the floor);
-                on any search, "passed_over" ({id: role}) for the
-                exclude_ids members that ranked above the floor ahead of the
-                last memory returned, the ones a search without exclude_ids
-                would have returned in their place; and "error" when the
+                on any search, "passed_over" ({id: {"role", "score"}}) for
+                the exclude_ids members that ranked above the floor ahead of
+                the last memory returned, the ones a search without
+                exclude_ids would have returned in their place; and "error" when the
                 search failed, which otherwise returns the same [] as a
                 search that found nothing.
             deepen_past_excluded: Fill top_k with memories outside
@@ -940,7 +940,9 @@ class MemoryService:
                 if mem["id"] in exclude_ids:
                     logger.debug(f"SKIP (already retrieved): {mem['id'][:8]}...")
                     if report is not None:
-                        report.setdefault("passed_over", {})[mem["id"]] = mem.get("role")
+                        report.setdefault("passed_over", {})[mem["id"]] = {
+                            "role": mem.get("role"), "score": mem["score"],
+                        }
                     continue
 
                 logger.debug(f"INCLUDE: {mem['id'][:8]}... score={mem['score']:.3f}")

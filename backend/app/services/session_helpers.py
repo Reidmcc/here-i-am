@@ -198,6 +198,11 @@ def drop_in_context_reflections(
 # they neither crowd the human's words nor count as the entity's own
 # (settings.retrieval_top_k_correspondent).
 POOL_ALL = "all"
+
+
+class CandidateSearchError(RuntimeError):
+    """A search behind a back-filled retrieval failed (search_candidate_pools)."""
+
 POOL_HUMAN = ROLE_FILTER_HUMAN
 POOL_AI = ROLE_FILTER_AI
 POOL_CORRESPONDENT = ROLE_FILTER_CORRESPONDENT
@@ -243,7 +248,7 @@ async def search_candidate_pools(
     log_prefix: str = "[MEMORY]",
     correspondent_pool: bool = False,
     exclude_ids: Optional[Set[str]] = None,
-    passed_over: Optional[Dict[str, Optional[str]]] = None,
+    passed_over: Optional[Dict[str, Dict[str, Any]]] = None,
     **search_kwargs: Any,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
@@ -277,9 +282,13 @@ async def search_candidate_pools(
     is drawn from memories not yet in view. Without it (None, the default)
     in-view memories come back as candidates and the caller decides what
     they cost. passed_over, when given, is filled with the excluded
-    memories some search ranked ahead of what it returned ({id: role}),
-    so the caller can say how many in-view memories the back-fill stepped
-    over.
+    memories some search ranked ahead of what it returned
+    ({id: {"role", "score", "pool"}}, the higher score where two searches
+    met one), for count_backfill_passed_over. A back-filled search that
+    failed raises CandidateSearchError: search_memories reports a failure
+    as an empty result, and under back-fill an empty result beside the
+    in-view rows other searches stepped over would read as "nothing new
+    above the floor" when part of the search never ran.
     """
     queries = [
         (source, query)
@@ -311,9 +320,17 @@ async def search_candidate_pools(
         )
         for i, (pool, _source, query) in enumerate(plan)
     ])
+    failures = [report["error"] for report in reports if report.get("error")]
+    if failures:
+        raise CandidateSearchError(
+            f"{len(failures)} of {len(plan)} memory searches failed: {failures[0]}"
+        )
     if passed_over is not None:
-        for report in reports:
-            passed_over.update(report.get("passed_over") or {})
+        for (pool, _source, _query), report in zip(plan, reports, strict=True):
+            for mem_id, seen in (report.get("passed_over") or {}).items():
+                current = passed_over.get(mem_id)
+                if current is None or seen["score"] > current["score"]:
+                    passed_over[mem_id] = {**seen, "pool": pool}
 
     best_by_pool: Dict[str, Dict[str, Dict[str, Any]]] = {pool: {} for pool in pools}
     sources_by_pool: Dict[str, Dict[str, Set[str]]] = {pool: {} for pool in pools}
@@ -347,6 +364,43 @@ async def search_candidate_pools(
             f"(pool={pool}, {len(queries)} queries)"
         )
     return candidate_pools
+
+
+def count_backfill_passed_over(
+    passed_over: Dict[str, Dict[str, Any]],
+    new_candidates: List[Dict[str, Any]],
+    top_k_by_pool: Dict[str, int],
+) -> Tuple[int, int]:
+    """
+    What a back-filled pull stepped over, counted the way a pull without
+    back-fill would have reported it, so the two stamps can be read side
+    by side: (verbatim in-view memories that would have held a slot,
+    in-view reflections).
+
+    Without back-fill an in-view reflection leaves the pool before the cut
+    wherever it ranks (issue #328), so every reflection stepped over
+    counts. An in-view verbatim memory holds a slot only if it ranks within
+    its pool's top N, so per pool the in-view verbatim rows and the new
+    candidates (enriched, so released and archived rows are already gone)
+    are ranked together and the in-view rows within the top N counted.
+    The ranking is by similarity, which is all the search saw of the
+    in-view rows; the pull itself ranks by similarity * (1 + significance),
+    so a count near the cut can differ by one from what the setting off
+    would have said.
+    """
+    reflections = sum(1 for seen in passed_over.values() if seen.get("role") == "reflection")
+    held = 0
+    for pool, top_k in top_k_by_pool.items():
+        ranked = [
+            (seen["score"], True) for seen in passed_over.values()
+            if seen.get("pool") == pool and seen.get("role") != "reflection"
+        ] + [
+            (item["candidate"]["score"], False) for item in new_candidates
+            if item.get("pool", POOL_ALL) == pool
+        ]
+        ranked.sort(key=lambda entry: entry[0], reverse=True)
+        held += sum(1 for _score, in_view in ranked[:max(top_k, 0)] if in_view)
+    return held, reflections
 
 
 @dataclass

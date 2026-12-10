@@ -535,7 +535,7 @@ def test_backfill_stamp_after_a_block_says_what_was_passed_over():
     )
 
 
-def test_backfill_zero_new_says_nothing_else_cleared_the_floor():
+def test_backfill_zero_new_says_nothing_new_was_selected():
     out, _ = run_hook(
         "hello",
         body={
@@ -548,7 +548,7 @@ def test_backfill_zero_new_says_nothing_else_cleared_the_floor():
     assert lines(out)[0] == (
         "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; back-fill on: "
         "passed over 1 in-context verbatim match and 0 in-context reflections; "
-        "nothing else above the floor)."
+        "nothing new selected)."
     )
     assert MATCHED_ZERO not in out
 

@@ -56,7 +56,9 @@ reflections skipped; in-context verbatim held 0 slots)"). With back-fill
 on (the backend's CLAUDE_CODE_RETRIEVAL_BACKFILL, reported as
 retrieval_backfill) nothing in view holds a slot, and the stamp says what
 the search stepped over instead ("matched: 5 new (back-fill on: passed
-over 3 in-context verbatim matches and 1 in-context reflection)").
+over 3 in-context verbatim matches and 1 in-context reflection)"), counted
+the way a pull without it would have counted held slots, so the two read
+side by side.
 
 Fail-soft, loudly: a failure still exits 0 with the prompt going through
 unmodified (never exits 2 — that would block the prompt), but prints a
@@ -434,7 +436,7 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
                 return (
                     "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
                     f"{dedup_detail(already, reflections, True, passed)}; "
-                    "nothing else above the floor)."
+                    "nothing new selected)."
                 )
         elif reflections > 0:
             return (

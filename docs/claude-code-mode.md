@@ -803,10 +803,20 @@ are never read — the extraction takes `text` blocks only.
   0.4), and a compaction, after which what accumulated is no longer in
   view. Back-filled memories are retrieved like any other, so their
   `times_retrieved` rises with each pull that reaches them. The response
-  reports `retrieval_backfill`, and the in-view memories a search stepped
-  over as `in_context_passed_over` (verbatim; `already_in_context` is 0,
-  since nothing in view holds a slot) and `in_context_reflections_skipped`
-  (reflections, as before).
+  reports `retrieval_backfill`, and what the searches stepped over counted
+  the way the setting off would have reported it
+  (`session_helpers.count_backfill_passed_over`):
+  `in_context_passed_over` is the in-view verbatim memories that would
+  have held a slot (per pool, the in-view rows ranked with the new
+  candidates and counted within the top N; by similarity, which is all the
+  search saw of them, so a count at the cut can differ by one), and
+  `in_context_reflections_skipped` every in-view reflection stepped over,
+  as before. `already_in_context` is 0, since nothing in view holds a
+  slot. A failed search under back-fill raises
+  (`session_helpers.CandidateSearchError`), so the hook reports a failed
+  retrieval rather than a zero: `search_memories` reports a failure as an
+  empty result, and beside the in-view rows other searches stepped over
+  that would read as "nothing new".
 - **Each retrieved memory's header ends with the similarity that surfaced
   it** (`- similarity 0.53]`; the higher of its scores against the two
   queries), and its summary line carries it too (`via Claude Code,
@@ -1216,9 +1226,10 @@ keyed on that status (`empty_retrieval_stamp`), each with distinct text:
   #328 is visible from inside the session. Nothing suppressed, no line.
   With back-fill on it says what the search stepped over instead:
   `matched: 5 new (back-fill on: passed over 3 in-context verbatim matches
-  and 1 in-context reflection).`, and when nothing new cleared the floor,
-  `matched: 0 new (retrieval ran; back-fill on: passed over …; nothing
-  else above the floor).`
+  and 1 in-context reflection).`, counted as the setting off would have
+  counted held slots, so the two read side by side; and when nothing new
+  was selected, `matched: 0 new (retrieval ran; back-fill on: passed over
+  …; nothing new selected).`
 - `[HERE I AM] No automatic retrieval ran for this prompt (wakeup tick); use
   memory_query if you need recall.` — the reason varies: `wakeup tick`
   (the hook knows it dropped the sentinel), `nothing to query, e.g. a bare
