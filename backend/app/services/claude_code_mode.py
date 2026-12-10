@@ -62,6 +62,7 @@ from app.services.memory_context import (
     format_memory_as_context_message,
     format_memory_link_lines,
     format_memory_origin,
+    format_memory_similarity,
     format_researcher_change_check_failure,
     memory_role_label,
 )
@@ -79,6 +80,7 @@ from app.services.rooms_registry import (
 from app.services.session_helpers import (
     POOL_CORRESPONDENT,
     calculate_significance,
+    count_backfill_passed_over,
     retrieval_top_k_by_pool,
     search_candidate_pools,
     select_top_by_pool,
@@ -114,6 +116,13 @@ class RetrievalResult:
     in_context_reflections_skipped counts already-linked reflections the
     pull ranked highly and dropped from the pool *before* the cut, so they
     held no slot (issue #328).
+
+    With back-fill on (settings.claude_code_retrieval_backfill) nothing in
+    view holds a slot: already_in_context is 0, in_context_passed_over
+    counts the in-view verbatim memories that would have held a slot with
+    it off (count_backfill_passed_over), the reflections stepped over are
+    in_context_reflections_skipped as before, and backfill says which
+    reading applies. So the two settings' stamps read side by side.
     """
     status: str
     context: str = ""
@@ -126,6 +135,8 @@ class RetrievalResult:
     items: List[Dict[str, str]] = field(default_factory=list)
     already_in_context: int = 0
     in_context_reflections_skipped: int = 0
+    in_context_passed_over: int = 0
+    backfill: bool = False
     error: str = ""
 
 
@@ -2068,7 +2079,9 @@ async def retrieve_for_prompt(
     #335) — re-rank each pool by similarity * (1 + significance), drop
     already-retrieved *reflections* before the cut (they hold no slot —
     issue #328), take each pool's top N, then skip already-retrieved
-    verbatim memories without backfill.
+    verbatim memories without backfill. With
+    settings.claude_code_retrieval_backfill on, already-retrieved memories
+    are left out of the searches instead, so each pool's top N is all new.
 
     Selected memories get update_retrieval_count (link + times_retrieved), so
     deliberate significance dynamics work identically to native mode, and the
@@ -2132,6 +2145,13 @@ async def retrieve_for_prompt(
 
     assistant_query = await _last_assistant_content(db, conversation.id)
 
+    # Back-fill: what is already in view is left out of the searches, which
+    # deepen past it, so every pool's top N is new. passed_over collects the
+    # in-view memories they stepped over, for the hook's count. A failed
+    # search raises (CandidateSearchError), so it is reported as a failed
+    # retrieval, never as "nothing new"
+    backfill = settings.claude_code_retrieval_backfill
+    passed_over: Dict[str, Dict[str, Any]] = {}
     candidate_pools = await search_candidate_pools(
         memory_service.search_memories,
         prompt,
@@ -2140,6 +2160,8 @@ async def retrieve_for_prompt(
         split_by_role=split_by_role,
         correspondent_pool=POOL_CORRESPONDENT in top_k_by_pool,
         log_prefix="[CC MODE]",
+        exclude_ids=set(already_retrieved) if backfill else None,
+        passed_over=passed_over,
         exclude_conversation_id=conversation.id,
         exclude_conversation_after=conversation.last_compacted_at,
         entity_id=entity_index,
@@ -2192,6 +2214,19 @@ async def retrieve_for_prompt(
         except Exception as e:
             logger.error(f"[CC MODE] Error processing candidate {candidate.get('id')}: {e}")
 
+    # What back-fill stepped over, counted as the setting off would have
+    # reported it (verbatim that would have held a slot; reflections)
+    passed_over_verbatim, passed_over_reflections = count_backfill_passed_over(
+        passed_over, enriched, top_k_by_pool
+    )
+    if backfill:
+        logger.info(
+            f"[CC MODE] Back-fill on: {len(already_retrieved)} memories in view "
+            f"left out of the search; {len(passed_over)} of them ranked above "
+            f"what came back; {passed_over_verbatim} verbatim would have held "
+            f"a slot, {passed_over_reflections} reflections stepped over"
+        )
+
     # Rank each pool and cut it at its top N. Already-linked reflections
     # leave the pool before the cut, so they hold no slot and the
     # next-ranked candidate moves up (issue #328); already-linked verbatim
@@ -2214,7 +2249,8 @@ async def retrieve_for_prompt(
     )
 
     # Skip already-retrieved memories without backfilling from lower-ranked
-    # candidates (native semantics: preserves the integrity of the top-k)
+    # candidates (native semantics: preserves the integrity of the top-k).
+    # With back-fill on the searches left them out, so none are here
     selected: List[Dict[str, Any]] = []
     for item in top_candidates:
         mem_data = item["mem_data"]
@@ -2259,12 +2295,16 @@ async def retrieve_for_prompt(
         for item in unselected:
             logger.info(f"[CC MODE]   [NOT SELECTED] {_selection_log_detail(item)}")
 
+    reflections_skipped = len(skipped_reflections) + passed_over_reflections
     if not selected:
         return RetrievalResult(
             status=RETRIEVAL_RAN,
             already_in_context=skipped,
-            in_context_reflections_skipped=len(skipped_reflections),
+            in_context_reflections_skipped=reflections_skipped,
+            in_context_passed_over=passed_over_verbatim,
+            backfill=backfill,
         )
+    similarities = {item["mem_data"]["id"]: item["candidate"]["score"] for item in selected}
 
     mem_datas = [item["mem_data"] for item in selected]
     # Link markers (issues #366, #368): current as of this prompt — a
@@ -2301,11 +2341,12 @@ async def retrieve_for_prompt(
             correspondent=mem_data.get("correspondent"),
             correspondent_channel=mem_data.get("correspondent_channel"),
             annotation=annotations.get(mem_data["id"]),
+            similarity=similarities.get(mem_data["id"]),
         )["content"]
         for mem_data in mem_datas
     ]
     block = RETRIEVAL_BLOCK_HEADER + "\n\n" + "\n\n".join(texts)
-    summary = render_retrieval_summary(mem_datas, revision_notes)
+    summary = render_retrieval_summary(mem_datas, revision_notes, similarities)
     # One entry per memory, in rank order, each with its rendered marker and
     # its summary line: the hook fits the block to its stdout budget from
     # these — whole markers while they fit, summary lines for the rest —
@@ -2315,7 +2356,8 @@ async def retrieve_for_prompt(
             "id": mem_data["id"],
             "text": text,
             "summary": render_retrieval_summary_line(
-                mem_data, revision_notes.get(mem_data["id"])
+                mem_data, revision_notes.get(mem_data["id"]),
+                similarities.get(mem_data["id"]),
             ),
         }
         for mem_data, text in zip(mem_datas, texts, strict=True)
@@ -2328,17 +2370,22 @@ async def retrieve_for_prompt(
         header=RETRIEVAL_BLOCK_HEADER,
         items=items,
         already_in_context=skipped,
-        in_context_reflections_skipped=len(skipped_reflections),
+        in_context_reflections_skipped=reflections_skipped,
+        in_context_passed_over=passed_over_verbatim,
+        backfill=backfill,
     )
 
 
 def render_retrieval_summary_line(
-    mem_data: Dict[str, Any], revision_note: Optional[str] = None
+    mem_data: Dict[str, Any],
+    revision_note: Optional[str] = None,
+    similarity: Optional[float] = None,
 ) -> str:
     """One memory as a summary line: the short id (usable with memory_query /
     memory_mark / memory_neighbors), date, the marker vocabulary's provenance
-    labels, and a first-line snippet — followed by the revision pointer, when
-    a later reflection corrected or revised it, so the snippet is never met
+    labels, the similarity that surfaced it when given (as in the marker),
+    and a first-line snippet — followed by the revision pointer, when a
+    later reflection corrected or revised it, so the snippet is never met
     without its correction."""
     first_line = next(
         (ln.strip() for ln in mem_data["content"].splitlines() if ln.strip()),
@@ -2349,7 +2396,8 @@ def render_retrieval_summary_line(
     return (
         f"- {mem_data['id'][:8]} ({local_date(mem_data['created_at'])} - "
         f"{memory_role_label(mem_data['role'], mem_data.get('sibling_session'), mem_data.get('correspondent'), mem_data.get('correspondent_channel'))} - "
-        f"{format_memory_origin(mem_data.get('source', 'native'))}): {first_line}"
+        f"{format_memory_origin(mem_data.get('source', 'native'))}"
+        f"{format_memory_similarity(similarity, separator=', ')}): {first_line}"
         + (f" {revision_note}" if revision_note else "")
     )
 
@@ -2357,6 +2405,7 @@ def render_retrieval_summary_line(
 def render_retrieval_summary(
     mem_datas: List[Dict[str, Any]],
     revision_notes: Optional[Dict[str, str]] = None,
+    similarities: Optional[Dict[str, float]] = None,
 ) -> str:
     """
     A compact inline stand-in for a spilled retrieval block: one summary
@@ -2366,7 +2415,11 @@ def render_retrieval_summary(
     that didn't fit.
     """
     lines = [
-        render_retrieval_summary_line(mem_data, (revision_notes or {}).get(mem_data["id"]))
+        render_retrieval_summary_line(
+            mem_data,
+            (revision_notes or {}).get(mem_data["id"]),
+            (similarities or {}).get(mem_data["id"]),
+        )
         for mem_data in mem_datas
     ]
     count = len(mem_datas)

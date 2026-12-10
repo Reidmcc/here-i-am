@@ -24,6 +24,12 @@ from app.services.memory_tools import (
     query_memories,
     set_memory_tool_context,
 )
+from app.services.session_helpers import (
+    POOL_ALL,
+    CandidateSearchError,
+    count_backfill_passed_over,
+    search_candidate_pools,
+)
 
 pytestmark = pytest.mark.usefixtures("no_memory_links")
 
@@ -600,3 +606,139 @@ class TestSearchDateBound:
         assert index.search.call_count == 1
         assert len(results) == 2
         cache.set_search_results.assert_called_once()
+
+
+class TestSearchDeepensPastExcluded:
+    """Claude Code back-fill (settings.claude_code_retrieval_backfill):
+    deepen_past_excluded fills top_k with memories outside exclude_ids,
+    deepening the fetch past them the way a date bound does, and reports
+    the excluded ones it stepped over."""
+
+    @staticmethod
+    def _ranked(k, in_view=6):
+        # The nearest six are in view; new ones rank below them
+        out = [_hit(f"seen-{i}", 0.9 - 0.01 * i) for i in range(min(k, in_view))]
+        out += [_hit(f"new-{i}", 0.7 - 0.001 * i) for i in range(k - len(out))]
+        return out
+
+    @pytest.mark.asyncio
+    async def test_fills_top_k_past_the_excluded(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, cache = _service(index)
+        seen = {f"seen-{i}" for i in range(6)}
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids=seen, deepen_past_excluded=True, report=report,
+        )
+
+        depths = [c.kwargs["query"]["top_k"] for c in index.search.call_args_list]
+        assert depths == [4, 16]
+        assert [r["id"] for r in results] == ["new-0", "new-1"]
+        assert set(report["passed_over"]) == seen
+        assert report["passed_over"]["seen-0"] == {"role": "assistant", "score": 0.9}
+        # A deepened fetch is not what the cache keys on
+        cache.get_search_results.assert_not_called()
+        cache.set_search_results.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_it_the_excluded_leave_fewer(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, _ = _service(index)
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids={f"seen-{i}" for i in range(6)}, report=report,
+        )
+
+        assert index.search.call_count == 1
+        assert results == []
+        assert len(report["passed_over"]) == 4  # the fetch held four, all seen
+
+    @pytest.mark.asyncio
+    async def test_stops_at_the_floor(self, pinecone_settings):
+        # Everything above the floor is in view: one fetch, nothing back
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(lambda k: [
+            _hit("seen-0", 0.9), _hit("seen-1", 0.8), _hit("faint", 0.2),
+        ]))
+        service, _ = _service(index)
+        report = {}
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids={"seen-0", "seen-1"},
+            deepen_past_excluded=True, report=report,
+        )
+
+        assert results == []
+        assert index.search.call_count == 1
+        assert set(report["passed_over"]) == {"seen-0", "seen-1"}
+
+    @pytest.mark.asyncio
+    async def test_nothing_excluded_is_the_plain_search(self, pinecone_settings):
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(self._ranked))
+        service, cache = _service(index)
+
+        results = await service.search_memories(
+            "q", top_k=2, exclude_ids=set(), deepen_past_excluded=True,
+        )
+
+        assert index.search.call_count == 1
+        assert [r["id"] for r in results] == ["seen-0", "seen-1"]
+        cache.get_search_results.assert_called_once()
+
+
+class TestBackfillWithTheRealSearch:
+    """search_candidate_pools over the real search_memories (review of PR
+    427): a failed search raises instead of reading as "nothing new", and
+    what back-fill stepped over is counted as held slots, against the pool's
+    cut, not the fetch."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_search_raises(self, pinecone_settings):
+        calls = []
+
+        def search(namespace, query):
+            calls.append(query["inputs"]["text"])
+            if len(calls) == 1:
+                raise RuntimeError("pinecone is down")
+            result = MagicMock()
+            result.result.hits = [_hit("seen-0", 0.9, role="human")]
+            return result
+        index = MagicMock()
+        index.search = MagicMock(side_effect=search)
+        service, _ = _service(index)
+
+        with pytest.raises(CandidateSearchError, match="1 of 2 memory searches failed"):
+            await search_candidate_pools(
+                service.search_memories, "the prompt", "my last message",
+                fetch_k=10, split_by_role=False, exclude_ids={"seen-0"}, passed_over={},
+            )
+
+    @pytest.mark.asyncio
+    async def test_passed_over_counts_against_the_cut(self, pinecone_settings):
+        seen = {f"seen-{i}" for i in range(8)}
+
+        def hits(k):
+            # Eight in view rank above every new row
+            out = [_hit(f"seen-{i}", 0.9 - 0.01 * i, role="human") for i in range(8)]
+            out += [_hit(f"new-{i}", 0.7 - 0.01 * i, role="human") for i in range(max(k - 8, 0))]
+            return out[:k]
+        index = MagicMock()
+        index.search = MagicMock(side_effect=_respond(hits))
+        service, _ = _service(index)
+        passed_over = {}
+
+        pools = await search_candidate_pools(
+            service.search_memories, "the prompt", None,
+            fetch_k=10, split_by_role=False, exclude_ids=seen, passed_over=passed_over,
+        )
+
+        assert len(pools[POOL_ALL]) == 10
+        assert set(passed_over) == seen  # every in-view row ranked above the new ones
+        new = [{"candidate": hit, "pool": hit["_pool"]} for hit in pools[POOL_ALL]]
+        # The setting off, cut at 3, would have said "held 3 slots"
+        assert count_backfill_passed_over(passed_over, new, {POOL_ALL: 3}) == (3, 0)

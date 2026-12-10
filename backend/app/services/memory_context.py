@@ -30,6 +30,22 @@ def format_memory_origin(origin: str) -> str:
     return "via Here I Am"
 
 
+def format_memory_similarity(similarity: Optional[float], separator: str = " - ") -> str:
+    """
+    The similarity that surfaced a memory, as the last field of its header
+    (" - similarity 0.53"), or "" when there is none to show.
+
+    Claude Code's automatic retrieval passes it, so the effect of a
+    retrieval setting (back-fill, settings.claude_code_retrieval_backfill)
+    can be read prompt by prompt. Native markers never carry it: a reload
+    re-renders them from the database, which doesn't keep the score, and
+    they must stay byte-identical for the prompt cache.
+    """
+    if similarity is None:
+        return ""
+    return f"{separator}similarity {similarity:.2f}"
+
+
 def memory_snippet(content: str, max_length: int = 80) -> str:
     """Whitespace-collapsed opening of a memory, for one-line listings."""
     collapsed = " ".join((content or "").split())
@@ -423,6 +439,7 @@ def format_memory_as_context_message(
     annotation: Optional[str] = None,
     correspondent: Optional[str] = None,
     correspondent_channel: Optional[str] = None,
+    similarity: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Format a memory as a user message for insertion into conversation context.
@@ -457,6 +474,10 @@ def format_memory_as_context_message(
                 an outside correspondent, whose and by which channel (see
                 memory_role_label). From the message row, like
                 sibling_session.
+        similarity: The score that surfaced it, appended to the header
+                (format_memory_similarity). Claude Code's automatic
+                retrieval only: native callers leave it None, since a reload
+                could not render it again.
 
     Returns:
         Dict formatted as a conversation context message with memory metadata
@@ -471,7 +492,8 @@ def format_memory_as_context_message(
     # pure function of created_at and LOCAL_TIMEZONE, so live and reloaded
     # markers stay identical
     formatted_content = (
-        f"[MEMORY {short_id} from {local_stamp(created_at)} - {role_label} - {origin_label}]\n"
+        f"[MEMORY {short_id} from {local_stamp(created_at)} - {role_label} - {origin_label}"
+        f"{format_memory_similarity(similarity)}]\n"
         f"{annotation_lines}{content}\n[/MEMORY]"
     )
     

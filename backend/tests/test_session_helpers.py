@@ -25,6 +25,7 @@ from app.services.session_helpers import (
     add_cache_control_to_tool_result,
     build_memory_queries,
     calculate_significance,
+    count_backfill_passed_over,
     drop_in_context_reflections,
     estimate_prompt_tokens,
     get_message_content_text,
@@ -364,6 +365,44 @@ class TestSearchCandidatePools:
         )
         search.assert_not_awaited()
         assert pools == {POOL_HUMAN: [], POOL_AI: []}
+
+    async def test_backfill_excludes_in_view_and_collects_what_it_stepped_over(self):
+        seen = {"h1", "r1"}
+
+        async def search(query, top_k, role_filter=None, **kwargs):
+            # Stands in for search_memories' deepen_past_excluded
+            assert kwargs["exclude_ids"] == seen
+            assert kwargs["deepen_past_excluded"] is True
+            hits = [h for h in self.HITS if role_matches_filter(h.get("role"), role_filter)]
+            for hit in hits:
+                if hit["id"] in seen:
+                    kwargs["report"].setdefault("passed_over", {})[hit["id"]] = {
+                        "role": hit["role"], "score": hit["score"],
+                    }
+            return [dict(h) for h in hits if h["id"] not in seen]
+
+        passed_over = {}
+        pools = await search_candidate_pools(
+            AsyncMock(side_effect=search), "the prompt", "my last message",
+            fetch_k=10, split_by_role=True, exclude_ids=seen, passed_over=passed_over,
+        )
+        assert [h["id"] for h in pools[POOL_HUMAN]] == []
+        assert {h["id"] for h in pools[POOL_AI]} == {"a1", "s1", "u1"}
+        assert passed_over == {
+            "h1": {"role": "human", "score": 0.9, "pool": POOL_HUMAN},
+            "r1": {"role": "reflection", "score": 0.7, "pool": POOL_AI},
+        }
+
+    async def test_without_backfill_no_exclusion_is_passed(self):
+        search = self._search()
+        passed_over = {}
+        await search_candidate_pools(
+            search, "the prompt", None, fetch_k=10, split_by_role=False,
+            passed_over=passed_over,
+        )
+        kwargs = search.await_args.kwargs
+        assert "exclude_ids" not in kwargs and "deepen_past_excluded" not in kwargs
+        assert passed_over == {}
 
     async def test_duplicate_within_a_pool_keeps_the_higher_score_and_both_sources(self):
         search = self._search(hits_by_query={
@@ -765,3 +804,40 @@ class TestDropInContextReflections:
         pool = [self._make_candidate("reflection", 0.9, "r1")]
         remaining, dropped = drop_in_context_reflections(pool, set())
         assert len(remaining) == 1 and dropped == []
+
+
+class TestCountBackfillPassedOver:
+    """What back-fill stepped over, counted as the setting off would have
+    reported held slots and skipped reflections."""
+
+    @staticmethod
+    def _new(*scores, pool=POOL_ALL):
+        return [{"candidate": {"score": s}, "pool": pool} for s in scores]
+
+    def test_in_view_rows_within_the_cut_count(self):
+        passed = {
+            "a": {"role": "human", "score": 0.9, "pool": POOL_ALL},
+            "b": {"role": "assistant", "score": 0.6, "pool": POOL_ALL},
+        }
+        # Ranked: a .9, new .8, new .7, b .6 -> cut 3 holds a only
+        assert count_backfill_passed_over(passed, self._new(0.8, 0.7), {POOL_ALL: 3}) == (1, 0)
+
+    def test_reflections_count_wherever_they_rank(self):
+        passed = {
+            "r": {"role": "reflection", "score": 0.41, "pool": POOL_ALL},
+            "a": {"role": "human", "score": 0.95, "pool": POOL_ALL},
+        }
+        assert count_backfill_passed_over(passed, self._new(0.9, 0.8, 0.7), {POOL_ALL: 3}) == (1, 1)
+
+    def test_nothing_new_means_the_in_view_rows_fill_the_cut(self):
+        passed = {f"v{i}": {"role": "human", "score": 0.9 - i / 100, "pool": POOL_HUMAN} for i in range(5)}
+        assert count_backfill_passed_over(passed, [], {POOL_HUMAN: 3, POOL_AI: 3}) == (3, 0)
+
+    def test_each_pool_has_its_own_cut(self):
+        passed = {
+            "h": {"role": "human", "score": 0.5, "pool": POOL_HUMAN},
+            "a": {"role": "assistant", "score": 0.9, "pool": POOL_AI},
+        }
+        new = self._new(0.8, 0.7, 0.6, pool=POOL_HUMAN) + self._new(0.4, pool=POOL_AI)
+        # human: h at .5 falls below three new rows; ai: a tops its pool
+        assert count_backfill_passed_over(passed, new, {POOL_HUMAN: 3, POOL_AI: 3}) == (1, 0)

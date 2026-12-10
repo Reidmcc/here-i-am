@@ -514,3 +514,53 @@ def test_dedup_line_survives_the_spill_branch(tmp_path):
         "matched: 1 new (3 in-context reflections skipped; in-context verbatim "
         "held 0 slots)."
     ) in out
+
+
+def test_backfill_stamp_after_a_block_says_what_was_passed_over():
+    out, _ = run_hook(
+        "hello",
+        body={
+            "context": "[MEMORY] something",
+            "memories_retrieved": 5,
+            "retrieval_status": "ran",
+            "retrieval_backfill": True,
+            "already_in_context": 0,
+            "in_context_passed_over": 3,
+            "in_context_reflections_skipped": 1,
+        },
+    )
+    assert lines(out)[1] == (
+        "[HERE I AM MEMORY RETRIEVAL] matched: 5 new (back-fill on: passed over "
+        "3 in-context verbatim matches and 1 in-context reflection)."
+    )
+
+
+def test_backfill_zero_new_says_nothing_new_was_selected():
+    out, _ = run_hook(
+        "hello",
+        body={
+            "context": "",
+            "retrieval_status": "ran",
+            "retrieval_backfill": True,
+            "in_context_passed_over": 1,
+        },
+    )
+    assert lines(out)[0] == (
+        "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; back-fill on: "
+        "passed over 1 in-context verbatim match and 0 in-context reflections; "
+        "nothing new selected)."
+    )
+    assert MATCHED_ZERO not in out
+
+
+def test_backfill_with_nothing_in_view_adds_no_line():
+    out, _ = run_hook(
+        "hello",
+        body={
+            "context": "[MEMORY] something",
+            "memories_retrieved": 5,
+            "retrieval_status": "ran",
+            "retrieval_backfill": True,
+        },
+    )
+    assert "matched:" not in out

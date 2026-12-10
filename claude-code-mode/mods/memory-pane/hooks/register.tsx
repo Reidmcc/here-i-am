@@ -322,7 +322,7 @@ export const register: Register = on => {
       return (
         <Box key={key} flexDirection="column" marginTop={1}>
           <Text wrap="wrap">
-            <Text bold>{memory.id}</Text> · {shownDate(memory.date)} · {memory.from} · {memory.via}
+            <Text bold>{memory.id}</Text> · {shownDate(memory.date)} · {memory.from} · {memory.via}{memory.similarity !== undefined ? ` · similarity ${memory.similarity.toFixed(2)}` : ''}
           </Text>
           <Text dimColor wrap="wrap">{whereLabel(memory, entry.files)}</Text>
           {memory.marks.map(mark => <Text dimColor wrap="wrap">{clip(mark)}</Text>)}

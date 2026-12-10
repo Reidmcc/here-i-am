@@ -20,6 +20,9 @@ export type MemoryCard = {
   from: string
   /** "via Here I Am" or "via Claude Code". */
   via: string
+  /** The similarity that surfaced it, when the header printed one
+   * (automatic retrieval in a Claude Code session). */
+  similarity?: number
   /** Link marker lines under the header ([revises ...], [sources: ...]). */
   marks: string[]
   /** The memory's text as printed, marker lines excluded. */

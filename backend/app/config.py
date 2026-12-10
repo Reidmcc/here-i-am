@@ -238,6 +238,18 @@ class Settings(BaseSettings):
     # the verbatim ground, including reflections saved just before
     # compaction; 0 disables)
     claude_code_post_compact_reflections_count: int = 10
+    # Back-fill in a Claude Code session's automatic retrieval. Off (the
+    # default, and native mode always): a memory already in view keeps its
+    # place in the ranking and holds its slot, so a pull whose top matches
+    # are all in view brings nothing new — a long conversation never fills
+    # with ever-weaker matches. On: memories already in view are left out
+    # of the search itself, so every pull brings up to its full top-k of
+    # memories not yet in view, the next-ranked taking the slots the
+    # in-view ones would have held. The similarity floor still bounds how
+    # weak a back-filled memory can be, and a compaction clears what
+    # accumulated. Each retrieved memory's similarity is printed in its
+    # header either way, so the effect can be read prompt by prompt.
+    claude_code_retrieval_backfill: bool = False
     # The talk the compaction mod puts back after a Claude Code compaction
     # (issue #383; claude-code-mode/mods/compact-talk): this conversation's own
     # rows, newest first back to a budget (rendered rows, in the harness's
