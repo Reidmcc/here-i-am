@@ -308,12 +308,39 @@ again when updating.
 *(to check on the machine)*
 
 - `tailscale version` on every device: 1.106 or later.
-- On the cloud machine, once a device has connected:
-  `tailscale status --verbose` (v1.106.4 or later) labels the connection
-  `hybrid-pq` when the post-quantum handshake is in use. A device without
-  the label is running an older client. First run: a laptop on 1.106.6 and
-  a desktop on 1.104.2 showed no label, and nothing else pointed it out.
-  The label itself has not been seen yet.
+- The tunnel's handshake, from the cloud machine. Send real traffic to the
+  other device first, then look:
+
+  ```bash
+  tailscale ping --tsmp -c 3 <device>
+  ```
+
+  ```bash
+  tailscale status --verbose
+  ```
+
+  With the post-quantum handshake in use, the device's row ends like this
+  (`hybrid-pq` sits between `active;` and the kind of connection):
+
+  ```
+  100.x.y.z  <device>  <account>@  windows  active; hybrid-pq; direct <ip>:41641, tx 2044 rx 1740
+  ```
+
+  `tailscale status --json` shows the same thing for that peer as
+  `"Protocol": "wg-v1-ts-pqh-v1"`.
+
+  **The traffic comes first for a reason.** A plain `tailscale ping` sends
+  discovery packets, and those never start a WireGuard handshake. Until
+  one has happened the row reads `active; direct …` with no label, the
+  JSON has no `Protocol` field, and `LastHandshake` is `0001-01-01`. So a
+  missing label means an older client only when `LastHandshake` is recent.
+  Before that, it means no handshake has happened yet. `ping --tsmp`, an
+  ordinary ping to the peer's `100.x` address, or any request will start
+  one.
+
+  First run: a laptop on 1.106.6 and a desktop on 1.104.2 showed no label,
+  and nothing else pointed it out. After the desktop was updated the label
+  appeared as above, with neither machine's Tailscale restarted by hand.
 - Whether the inner https handshake negotiates the hybrid group, from a
   machine with OpenSSL 3.5 or later:
   `openssl s_client -connect <machine>.<tailnet>.ts.net:443 -groups X25519MLKEM768 </dev/null`
