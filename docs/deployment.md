@@ -7,10 +7,21 @@ from your own devices, with Claude Code sessions on more than one of them
 **Read this first.** The application side of this guide is tested: the
 authentication it relies on, the settings it names, and the checks at the
 end are all exercised by the test suite and were run against a real
-server. The machine side is written from the tools' documentation and has
-**not yet been run on a real cloud machine**. Each step that still needs
-its first real run is marked *(to check on the machine)*, with what to look
-for. Update this file with what you find.
+server. The machine side was written from the tools' documentation and
+then had **one real run**: sections 1 to 5 and 7, on 2026-12-19 and 20, on
+an Ubuntu 26.04.1 laptop with an empty database (Tailscale 1.106.6, Python
+3.14.4, OpenSSL 3.5.5). What that run saw is written into each step as
+"First run". Sections 6 and 8, the notes share and a move of a real
+database have not been run. A step that still needs its first real run is
+marked *(to check on the machine)*, with what to look for. Update this file
+with what you find.
+
+**The machine does not have to be rented.** Everything here needs a Linux
+machine that stays on and is signed in to your Tailscale network. A laptop
+at home does as well as a cloud machine, with two differences: it has to be
+told to stay awake with its lid shut, and when it leaves the house the
+server leaves with it. Where this guide says "the cloud machine", read
+"the machine the server runs on".
 
 - [The shape](#the-shape)
 - [1. The server's own user](#1-the-servers-own-user)
@@ -62,8 +73,20 @@ sudo useradd --system --create-home --home-dir /srv/here-i-am --shell /usr/sbin/
 sudo -u hereiam git clone https://github.com/Reidmcc/here-i-am.git /srv/here-i-am/app
 ```
 
+A fresh Ubuntu has no `venv` module and no `pip`. Install the package that
+matches `python3 --version` first (on Ubuntu 26.04 that is
+`python3.14-venv`):
+
+```bash
+sudo apt install python3.14-venv
+```
+
 Then, as that user, the usual install (`python -m venv venv`, `pip install
 -r requirements.txt`) inside `/srv/here-i-am/app/backend`.
+
+First run: Python 3.14.4 installed the pinned requirements and `pip check`
+was clean. CI tests Python 3.11 to 3.13, and the test suite has not been
+run on 3.14.
 
 Make the directory unreadable to everyone else:
 
@@ -77,7 +100,8 @@ Check it from the account your Claude Code sessions will use (here `kira`):
 sudo -u kira cat /srv/here-i-am/app/backend/.env
 ```
 
-The right answer is `Permission denied`. *(to check on the machine)*
+The right answer is `Permission denied`. First run: `cat` of `.env` and
+`ls` of the directory were both refused from the other account.
 
 The notes are the exception: sessions must read and write them. They live
 outside that directory, owned by the server's user, and are shared as issue
@@ -118,15 +142,33 @@ HERE_I_AM_DATABASE_URL=sqlite+aiosqlite:////srv/here-i-am/data/here_i_am.db
 - The database path is absolute, outside the checkout, so a fresh clone
   never starts an empty one beside the code.
 
+- `PINECONE_INDEXES` must already hold an entry for the entity before
+  step 5. With none, `auth.sh init --entity Kira` refuses ("No entities
+  are configured … no entity to bind a token to"). It refuses before it
+  asks for a password, so nothing is left half-done.
+
 Create the data directories as the server's user, and close the file:
 
 ```bash
 sudo -u hereiam mkdir -p /srv/here-i-am/data /srv/here-i-am/backups
 ```
 
+The notes directory that `NOTES_BASE_DIR` names is outside the server's
+home, so it needs creating too. Closed to everyone else until the share is
+set up (issue #397), when sessions will need to reach it:
+
+```bash
+sudo install -d -o hereiam -g hereiam -m 700 /srv/here-i-am-notes
+```
+
 ```bash
 sudo chmod 600 /srv/here-i-am/app/backend/.env
 ```
+
+(If you write `.env` somewhere else first, `sudo install -o hereiam -g
+hereiam -m 600 <file> /srv/here-i-am/app/backend/.env` puts it in place
+already closed, so it is never readable by others even for a moment. The
+first run did it that way.)
 
 ## 3. Running it
 
@@ -153,9 +195,18 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
+Write that to a file, then put it in place and start it:
+
 ```bash
-sudo systemctl enable --now here-i-am
+sudo install -o root -g root -m 644 here-i-am.service /etc/systemd/system/here-i-am.service
 ```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now here-i-am
+```
+
+The `daemon-reload` is what makes systemd read the unit again, so the same
+line serves after any later edit to it.
 
 ```bash
 sudo journalctl -u here-i-am -f
@@ -164,6 +215,10 @@ sudo journalctl -u here-i-am -f
 At startup the server logs an `[AUTH]` warning for each thing that is
 missing (no password; Claude Code mode on with no entity token). Those
 warnings are the to-do list for step 5.
+
+First run: the unit's contents worked unchanged, installed with the two
+lines above. The server listened on `127.0.0.1:8000` and nowhere else, and
+both warnings appeared.
 
 ## 4. The private network and https
 
@@ -200,6 +255,14 @@ in (after step 5).
 
 Record what you saw here, so the next machine doesn't have to find out.
 
+First run: before the first `tailscale serve`, `tailscale status --json`
+showed `CertDomains` as null, and the command walked through turning on
+HTTPS certificates as described. Afterward `tailscale serve status` showed
+the address marked "(tailnet only)", proxying `/` to `127.0.0.1:8000`.
+With `AUTH_ALLOWED_ORIGINS` already set, the browser login over https
+worked the first time. The `him_session` cookie was marked `Secure` and
+`HttpOnly` with `AUTH_COOKIE_SECURE` left at its default.
+
 ### Post-quantum key exchange
 
 Everything between your devices and the server crosses the Tailscale
@@ -221,7 +284,11 @@ that.
   post-quantum depends on the TLS library at each end. Python offers the
   hybrid group (X25519MLKEM768) when it is built against OpenSSL 3.5 or
   later: `python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`. Nothing in
-  Here I Am sets this and nothing needs to.
+  Here I Am sets this and nothing needs to. First run: `tailscale serve`
+  (1.106.6) negotiated that group with an OpenSSL 3.5.5 client, both when
+  the client asked for it and when it was left to choose. Python 3.14 has
+  no call that reports the negotiated group, so the hooks' own handshake
+  has not been observed. It uses the same OpenSSL and sets no groups.
 - **SSH to the machine**, for setting it up: OpenSSH 10.0 and later use a
   hybrid post-quantum key agreement (`mlkem768x25519-sha256`) by default.
   `ssh -V` on both ends.
@@ -244,13 +311,17 @@ again when updating.
 - On the cloud machine, once a device has connected:
   `tailscale status --verbose` (v1.106.4 or later) labels the connection
   `hybrid-pq` when the post-quantum handshake is in use. A device without
-  the label is running an older client.
+  the label is running an older client. First run: a laptop on 1.106.6 and
+  a desktop on 1.104.2 showed no label, and nothing else pointed it out.
+  The label itself has not been seen yet.
 - Whether the inner https handshake negotiates the hybrid group, from a
   machine with OpenSSL 3.5 or later:
   `openssl s_client -connect <machine>.<tailnet>.ts.net:443 -groups X25519MLKEM768 </dev/null`
-  and look for the negotiated group in the output. This has not been tried
-  against `tailscale serve` yet. If it fails, the tunnel's protection is
-  unchanged; note the result here.
+  and look for `Negotiated TLS1.3 group: X25519MLKEM768` in the output
+  (pipe it through `grep "Negotiated TLS1.3 group"`). First run: that line
+  appeared with the command exactly as written, over TLS 1.3, with
+  `Verify return code: 0 (ok)` and a Let's Encrypt ECDSA P-256
+  certificate. The same group was chosen with `-groups` left off.
 
 ## 5. Credentials
 
@@ -261,8 +332,10 @@ sudo -u hereiam /srv/here-i-am/app/backend/auth.sh init --name cloud-vm --entity
 ```
 
 It asks for the password you will log in with, and prints one token: the
-one for Claude Code sessions **on the cloud machine itself**. Then one more
-for each other machine:
+one for Claude Code sessions **on the cloud machine itself**. Name it for
+the machine it is for (the first run used `laptop`). It needs the entity's
+entry in `PINECONE_INDEXES` (step 2). Then one more for each other
+machine:
 
 ```bash
 sudo -u hereiam /srv/here-i-am/app/backend/auth.sh token create --name desktop --entity Kira
@@ -317,7 +390,10 @@ From any device on the tailnet, with `B` the https address:
 | `curl -s $B/api/auth/session -H "Authorization: Bearer <that token>"` | the token's name and entity |
 
 From a device that is **not** on the tailnet, the address should not
-answer at all. *(to check on the machine)*
+answer at all.
+
+First run: all four rows answered as listed, with the laptop's own entity
+token, and the address did not answer from off the tailnet.
 
 Then start a Claude Code session on each machine: the identity block
 arrives, and `claude mcp list` shows `here-i-am` connected. If a hook is
