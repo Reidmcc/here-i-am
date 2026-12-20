@@ -168,7 +168,9 @@ warnings are the to-do list for step 5.
 ## 4. The private network and https
 
 Install Tailscale on the cloud machine and on every device that will reach
-it, signed in to the same account. Then, on the cloud machine:
+it, signed in to the same account. Use **v1.106 or later on every one of
+them** (see [Post-quantum key exchange](#post-quantum-key-exchange) below).
+Then, on the cloud machine:
 
 ```bash
 sudo tailscale serve --bg 8000
@@ -197,6 +199,58 @@ in (after step 5).
   missing, set `AUTH_COOKIE_SECURE=always`.
 
 Record what you saw here, so the next machine doesn't have to find out.
+
+### Post-quantum key exchange
+
+Everything between your devices and the server crosses the Tailscale
+tunnel, so the tunnel's key exchange is the one that matters. An attacker
+who records traffic today can keep it until the key exchange that
+protected it can be broken. A post-quantum key exchange is what prevents
+that.
+
+- **The tunnel.** From Tailscale v1.106, two devices that both run v1.106
+  or later add an ML-KEM-768 key exchange to the WireGuard handshake
+  between them. There is nothing to turn on. If either end is older, that
+  pair falls back to the standard handshake without saying so, and the
+  standard handshake is not post-quantum. So the version matters on the
+  laptop and the phone as much as on the cloud machine. `tailscale version`
+  shows it.
+- **The https inside the tunnel** is a second layer on top of that.
+  `tailscale serve` answers it, and the hooks and memory tools call it
+  through Python's standard library, so whether this handshake is also
+  post-quantum depends on the TLS library at each end. Python offers the
+  hybrid group (X25519MLKEM768) when it is built against OpenSSL 3.5 or
+  later: `python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`. Nothing in
+  Here I Am sets this and nothing needs to.
+- **SSH to the machine**, for setting it up: OpenSSH 10.0 and later use a
+  hybrid post-quantum key agreement (`mlkem768x25519-sha256`) by default.
+  `ssh -V` on both ends.
+- **The server's own outbound calls** (the model provider, the vector
+  store, GitHub) are protected by whatever those services have deployed,
+  and by the same OpenSSL as above on this side.
+
+Not post-quantum yet, by Tailscale's own documentation as of December
+2026: a device's connection to Tailscale's coordination server, Tailnet
+Lock signatures, and the certificate `tailscale cert` provides (Let's
+Encrypt, ECDSA P-256). Those concern who a peer is and Tailscale's control
+traffic. They do not expose what crossed the tunnel. They are Tailscale's
+to change: read its
+[post-quantum page](https://tailscale.com/docs/concepts/post-quantum-cryptography)
+again when updating.
+
+*(to check on the machine)*
+
+- `tailscale version` on every device: 1.106 or later.
+- On the cloud machine, once a device has connected:
+  `tailscale status --verbose` (v1.106.4 or later) labels the connection
+  `hybrid-pq` when the post-quantum handshake is in use. A device without
+  the label is running an older client.
+- Whether the inner https handshake negotiates the hybrid group, from a
+  machine with OpenSSL 3.5 or later:
+  `openssl s_client -connect <machine>.<tailnet>.ts.net:443 -groups X25519MLKEM768 </dev/null`
+  and look for the negotiated group in the output. This has not been tried
+  against `tailscale serve` yet. If it fails, the tunnel's protection is
+  unchanged; note the result here.
 
 ## 5. Credentials
 
