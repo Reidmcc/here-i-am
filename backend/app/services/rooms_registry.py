@@ -65,7 +65,7 @@ missing row is a visible fact.
 import json
 import logging
 import os
-import tempfile
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -755,10 +755,16 @@ class RoomsRegistry:
 
 def _atomic_write(path: Path, text: str) -> None:
     """Write via a sibling temp file and os.replace, so a reader (or a
-    crash) never sees a half-written registry."""
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    crash) never sees a half-written registry.
+
+    The temp file is made with a plain exclusive open, not tempfile.mkstemp:
+    os.replace keeps the temp file's permissions, and mkstemp's are always
+    owner-only (0600, which also masks out a default ACL). On a machine where
+    the server runs as its own user and shares the notes through a group,
+    that left rooms.json and rooms.md unreadable to every session."""
+    tmp_name = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        with open(tmp_name, "x", encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.replace(tmp_name, path)
     except Exception:

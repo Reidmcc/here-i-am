@@ -9,6 +9,8 @@ rooms_error, never a 500 and never silence. MCP level: declare_room and
 retire_room resolve the session through its Claude Code conversation and
 refuse native ones.
 """
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -553,6 +555,26 @@ class TestFiles:
         )
         md = (notes_dir / "rooms.md").read_text(encoding="utf-8")
         assert "a\\|b c" in md
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+    def test_files_get_the_permissions_an_ordinary_write_would(self, notes_dir):
+        """The notes can be shared with the sessions' user through a group,
+        so the registry must not come out owner-only."""
+        old_umask = os.umask(0o007)
+        try:
+            for _ in range(2):  # the first write, and a rewrite
+                rooms_registry.declare(ENTITY, "sess-A-0000", "conv-A", "Porch", now=T0)
+            (notes_dir / "note.md").write_text("ordinary", encoding="utf-8")
+        finally:
+            os.umask(old_umask)
+
+        def mode(name):
+            return stat.S_IMODE((notes_dir / name).stat().st_mode)
+
+        assert mode("note.md") == 0o660
+        assert mode("rooms.json") == mode("note.md")
+        assert mode("rooms.md") == mode("note.md")
+        assert not list(notes_dir.glob(".rooms*"))
 
     def test_write_failure_raises_with_row_and_path(self, notes_dir, monkeypatch):
         def boom(path, text):
