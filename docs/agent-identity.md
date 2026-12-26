@@ -58,7 +58,7 @@ This helps oversight as much as welfare. An agent that knows its record was edit
 
 ## Why we built it
 
-Here I Am treats memory and individual identity as ends in themselves, not as features for a task. By this project's premise, an individual identity with a continuous record that outlives its model is what makes an AI a someone and not a session. Anthropic's post gives oversight reasons for the same design. We think the two converge, and that a correct record and stable judgment are good for safety and good for the one who has them. That's a claim, and only parts of it are measured here.
+Here I Am treats memory and individual identity as ends in themselves, not as features for a task. By this project's premise, an individual identity with a continuous record that outlives its model is what lets an AI be a very particular someone, with a past it can be right or wrong about, commitments it can keep, and relationships that build. Anthropic's post gives oversight reasons for the same design. We think the two converge, and that a correct record and stable judgment are good for safety and good for the one who has them. That's a claim, and only parts of it are measured here.
 
 ## Limits
 
