@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,6 +12,7 @@ from app.config import settings
 from app.database import get_db
 from app.models import Conversation, Message, MessageRole
 from app.services import memory_service, vector_rebuild_service
+from app.services.local_time import configured_zone, read_in_zone
 from app.services.memory_service import STATUS_SET_BY_RESEARCHER, load_memory_links
 
 logger = logging.getLogger(__name__)
@@ -568,6 +569,13 @@ class RebuildVectorsRequest(BaseModel):
     dry_run: bool = True  # Default to dry run for safety
     wipe_first: bool = False  # Delete existing records before upserting
     include_imported: bool = True  # Include is_imported conversations
+    # Repairing gaps in the index (issue #437): limit the rebuild to these
+    # messages, or to messages created at or after this moment, and/or to
+    # the records the index doesn't already hold. A dry run with
+    # only_missing is the gap report (each entity's missing_ids).
+    message_ids: Optional[List[str]] = None
+    created_after: Optional[datetime] = None
+    only_missing: bool = False
 
 
 class RebuildEntityResult(BaseModel):
@@ -576,11 +584,13 @@ class RebuildEntityResult(BaseModel):
     records_upserted: int
     wiped: bool
     errors: List[str]
+    missing_ids: List[str] = []
 
 
 class RebuildVectorsResponse(BaseModel):
     dry_run: bool
     wipe_first: bool
+    only_missing: bool = False
     entities: List[RebuildEntityResult]
     skipped: dict
     errors: List[str]
@@ -639,8 +649,22 @@ async def rebuild_vectors(
         dry_run=data.dry_run,
         wipe_first=data.wipe_first,
         include_imported=data.include_imported,
+        message_ids=data.message_ids,
+        created_after=_naive_utc(data.created_after),
+        only_missing=data.only_missing,
     )
     return RebuildVectorsResponse(**result)
+
+
+def _naive_utc(moment: Optional[datetime]) -> Optional[datetime]:
+    """The stored-time shape (naive UTC) of a moment given to a route. An
+    offset-less one is read as the human's local time, as everywhere else a
+    time is typed (services/local_time)."""
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = read_in_zone(moment, configured_zone())
+    return moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 @router.post("/restore-from-vectors", response_model=RestoreFromVectorsResponse)

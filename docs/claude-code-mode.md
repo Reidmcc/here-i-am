@@ -1238,7 +1238,7 @@ keyed on that status (`empty_retrieval_stamp`), each with distinct text:
 - `[HERE I AM] No automatic retrieval ran: memory is not configured for
   this entity.`
 - `[HERE I AM] Memory retrieval FAILED for this prompt (...). This turn's
-  input was recorded, but no memories were searched; ...` — the route
+  input was recorded in the archive, but no memories were searched; ...` — the route
   catches a retrieval exception instead of returning a 500, because the
   prompt was committed before the search ran and the hook's
   backend-unreachable notice ("NOT recorded") would otherwise lie. The
@@ -1252,6 +1252,44 @@ alone knows (a sentinel it dropped, a prompt that was pure plumbing). A
 letter-only turn is a query in its own right, so it gets `matched: 0`, not
 the skipped line. The lines are short on purpose — they land in context on
 every tick of a loop.
+
+**Recorded is not the same as findable by meaning (issue #437).** The
+archive (SQL) and the memory index (Pinecone) are written separately, and a
+store into the index can fail on its own; before #437 it did so silently and
+for good, and the turn still read as recorded. Now `store_memory` given the
+caller's session queues a failed store (`PendingMemoryStore`: the exact
+record it sent, and a hash of the row's content), `/retrieve` reports which
+of its rows missed the index (`index_store_failed`), retries up to
+`INDEX_REPAIR_PER_PROMPT` (5) of the entity's queued stores on every call,
+ticks included, unless its own store just failed (`index_repaired`,
+`index_pending`, `index_error`), and a background sweep
+(`MEMORY_INDEX_REPAIR_INTERVAL_SECONDS`, 600; 0 = off) covers native
+conversations and quiet rooms. A queued row whose message was deleted, or
+whose content changed since, is dropped, never stored with old text. The hook prints:
+
+- `[HERE I AM] MEMORY INDEX STORE FAILED for this prompt (<id>). It IS
+  recorded in the archive word for word (memory_read and memory_find see
+  it), but recall by meaning will not bring it back until it is stored. …`
+- `[HERE I AM] Memory index repaired: N earlier messages that had missed it
+  are stored now (<ids>).` — including the Stop hook's assistant rows, whose
+  own failure has no line to the entity until this one.
+- `[HERE I AM] N earlier messages are still waiting to be stored in the
+  memory index (last error: …); later prompts retry.`
+
+Nothing prints when every store landed. The cause #437 found was
+transport-level: on Linux the Pinecone client probes an idle connection
+only after 300 s, a NAT or load balancer had dropped pooled keep-alive
+connections after about two quiet minutes, and urllib3's default retry
+never repeats a POST once the request was sent, so the first upsert or
+search after a pause failed (the search wrapped as "Failed to connect; did
+you specify the correct index name?"). `memory_service.pinecone_retry_policy`
+now retries read errors on any verb, more times than the client's pool
+holds connections, so a pool of dead ones drains; every data-plane call the
+app makes is idempotent. The queue is for what still fails. Rows that
+missed the index before the queue existed are found by
+`POST /api/memories/rebuild-vectors` with `only_missing: true` (a dry run
+lists each entity's `missing_ids`) and repaired by the same call with
+`dry_run: false`, optionally limited by `message_ids` or `created_after`.
 
 **A failure notice must not be false either.** `/retrieve` commits the
 turn's rows before it runs retrieval, so a 500 (a peer row failing, Pinecone

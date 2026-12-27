@@ -410,6 +410,7 @@ async def send_message(
                     content=data.message,
                     created_at=human_msg.created_at,
                     entity_id=entity_id,
+                    db=db,
                 )
 
                 # For assistant messages:
@@ -424,6 +425,7 @@ async def send_message(
                         created_at=assistant_msg.created_at,
                         entity_id=entity_id,
                         model=model_used,
+                        db=db,
                     )
                 else:
                     await memory_service.store_memory(
@@ -434,6 +436,7 @@ async def send_message(
                         created_at=assistant_msg.created_at,
                         entity_id=entity_id,
                         model=model_used,
+                        db=db,
                     )
         else:
             # Standard single-entity conversation
@@ -444,6 +447,7 @@ async def send_message(
                 content=data.message,
                 created_at=human_msg.created_at,
                 entity_id=session.entity_id,
+                db=db,
             )
             await memory_service.store_memory(
                 message_id=str(assistant_msg.id),
@@ -453,6 +457,7 @@ async def send_message(
                 created_at=assistant_msg.created_at,
                 entity_id=session.entity_id,
                 model=model_used,
+                db=db,
             )
 
     return ChatResponse(
@@ -770,6 +775,7 @@ async def stream_message(data: ChatRequest):
                                     content=data.message,
                                     created_at=human_msg.created_at,
                                     entity_id=entity_id,
+                                    db=db,
                                 )
 
                             # For assistant messages:
@@ -784,6 +790,7 @@ async def stream_message(data: ChatRequest):
                                     created_at=assistant_msg.created_at,
                                     entity_id=entity_id,
                                     model=model_used,
+                                    db=db,
                                 )
                             else:
                                 await memory_service.store_memory(
@@ -794,6 +801,7 @@ async def stream_message(data: ChatRequest):
                                     created_at=assistant_msg.created_at,
                                     entity_id=entity_id,
                                     model=model_used,
+                                    db=db,
                                 )
                     else:
                         # Standard single-entity conversation.
@@ -808,6 +816,7 @@ async def stream_message(data: ChatRequest):
                                 content=data.message,
                                 created_at=human_msg.created_at,
                                 entity_id=session.entity_id,
+                                db=db,
                             )
                         await memory_service.store_memory(
                             message_id=str(assistant_msg.id),
@@ -817,6 +826,7 @@ async def stream_message(data: ChatRequest):
                             created_at=assistant_msg.created_at,
                             entity_id=session.entity_id,
                             model=model_used,
+                            db=db,
                         )
 
                 # Send stored event with message IDs
@@ -1245,6 +1255,7 @@ async def regenerate_response(data: RegenerateRequest):
                                     created_at=assistant_msg.created_at,
                                     entity_id=entity_id,
                                     model=model_used,
+                                    db=db,
                                 )
                             else:
                                 await memory_service.store_memory(
@@ -1255,6 +1266,7 @@ async def regenerate_response(data: RegenerateRequest):
                                     created_at=assistant_msg.created_at,
                                     entity_id=entity_id,
                                     model=model_used,
+                                    db=db,
                                 )
                     else:
                         await memory_service.store_memory(
@@ -1265,6 +1277,7 @@ async def regenerate_response(data: RegenerateRequest):
                             created_at=assistant_msg.created_at,
                             entity_id=session.entity_id,
                             model=model_used,
+                            db=db,
                         )
 
                 # Send stored event with message IDs

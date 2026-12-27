@@ -304,6 +304,15 @@ class RetrieveResponse(BaseModel):
     # usually fires no SessionStart, so /retrieve is where the entity hears
     # that this session is a continuation and which id is recording it.
     adoption_notice: str = ""
+    # The memory index (issue #437). index_store_failed: ids recorded by
+    # this call that are in the archive but missed the index (queued for
+    # retry). index_repaired: earlier queued rows of this entity stored by
+    # this call. index_pending: rows of this entity still queued, with the
+    # last error among them in index_error.
+    index_store_failed: List[str] = []
+    index_repaired: List[str] = []
+    index_pending: int = 0
+    index_error: str = ""
 
 
 class LogAssistantRequest(BaseModel):
@@ -721,6 +730,8 @@ async def retrieve(
             db, conversation, entity
         )
         _spawn_notes_sync(entity)
+        # A tick is a chance to repair too: a loop room may go hours on them
+        index = await cc.index_outcome(db, entity, [])
         return RetrieveResponse(
             conversation_id=str(conversation.id),
             human_message_id=None,
@@ -731,6 +742,7 @@ async def retrieve(
             rooms_notice=rooms_notice,
             rooms_error=rooms_error,
             adoption_notice=adoption_text,
+            **_index_fields(index),
         )
 
     # Rows are persisted under the ids the hook chose (when valid), and a
@@ -814,6 +826,14 @@ async def retrieve(
     # only diffs touch Pinecone)
     _spawn_notes_sync(entity)
 
+    # Recorded is not the same as findable by meaning (issue #437): say
+    # which of this turn's rows missed the index, and retry earlier misses
+    index = await cc.index_outcome(
+        db,
+        entity,
+        ([str(human_msg.id)] if human_msg else []) + peer_message_ids,
+    )
+
     return RetrieveResponse(
         conversation_id=str(conversation.id),
         human_message_id=str(human_msg.id) if human_msg else None,
@@ -833,7 +853,17 @@ async def retrieve(
         rooms_notice=rooms_notice,
         rooms_error=rooms_error,
         adoption_notice=adoption_text,
+        **_index_fields(index),
     )
+
+
+def _index_fields(index: "cc.IndexOutcome") -> Dict[str, object]:
+    return {
+        "index_store_failed": index.failed,
+        "index_repaired": index.repaired,
+        "index_pending": index.pending,
+        "index_error": index.error,
+    }
 
 
 def _valid_uuid(value: Optional[str]) -> Optional[str]:

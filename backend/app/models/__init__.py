@@ -7,6 +7,7 @@ from app.models.conversation_session_alias import ConversationSessionAlias
 from app.models.entity_setting import EntitySetting
 from app.models.memory_link import LINK_CITES, LINK_REVISES, VALID_LINK_KINDS, MemoryLink
 from app.models.message import Message, MessageRole
+from app.models.pending_memory_store import PendingMemoryStore
 
 __all__ = [
     "ApiToken",
@@ -23,6 +24,7 @@ __all__ = [
     "ConversationEntity",
     "EntitySetting",
     "MemoryLink",
+    "PendingMemoryStore",
     "LINK_CITES",
     "LINK_REVISES",
     "VALID_LINK_KINDS",

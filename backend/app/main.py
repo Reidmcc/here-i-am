@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -157,6 +158,30 @@ async def warn_auth_setup():
         logging.getLogger("app.main").warning(f"[AUTH] Could not check the auth setup: {e}")
 
 
+async def repair_memory_index_forever(interval_seconds: int) -> None:
+    """Store again, every interval, the messages that missed the memory
+    index (issue #437). Claude Code prompts retry their own entity's queue
+    as they arrive; this covers native conversations and quiet rooms."""
+    log = logging.getLogger("app.main")
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            async with async_session_maker() as db:
+                if await memory_service.count_pending_stores(db) == 0:
+                    continue
+                result = await memory_service.retry_pending_stores(db, limit=50)
+            if result["stored"] or result["failed"] or result["dropped"]:
+                log.info(
+                    f"[MEMORY] Index repair: {len(result['stored'])} stored, "
+                    f"{len(result['dropped'])} dropped, {result['remaining']} still queued"
+                    + (f" (last error: {result['error']})" if result["error"] else "")
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"[MEMORY] Index repair sweep failed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
@@ -165,9 +190,15 @@ async def lifespan(app: FastAPI):
     run_pinecone_connection_test()
     warn_retired_voice_settings()
     warn_unloadable_local_timezone()
+    repair_task = None
+    if memory_service.is_configured() and settings.memory_index_repair_interval_seconds > 0:
+        repair_task = asyncio.create_task(
+            repair_memory_index_forever(settings.memory_index_repair_interval_seconds)
+        )
     yield
     # Shutdown
-    pass
+    if repair_task is not None:
+        repair_task.cancel()
 
 
 def add_api_docs(app: FastAPI) -> None:

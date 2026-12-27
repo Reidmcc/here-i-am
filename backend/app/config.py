@@ -250,6 +250,12 @@ class Settings(BaseSettings):
     # accumulated. Each retrieved memory's similarity is printed in its
     # header either way, so the effect can be read prompt by prompt.
     claude_code_retrieval_backfill: bool = False
+    # Messages whose store into the memory index failed are queued
+    # (PendingMemoryStore, issue #437) and stored again: by each Claude Code
+    # prompt for its own entity, and by a background sweep this often, for
+    # every entity, so a native-only deployment repairs too. 0 turns the
+    # background sweep off (the per-prompt retry still runs).
+    memory_index_repair_interval_seconds: int = 600
     # The talk the compaction mod puts back after a Claude Code compaction
     # (issue #383; claude-code-mode/mods/compact-talk): this conversation's own
     # rows, newest first back to a budget (rendered rows, in the harness's
