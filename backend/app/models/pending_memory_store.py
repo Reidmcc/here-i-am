@@ -39,10 +39,12 @@ class PendingMemoryStore(Base):
       it ("Memory index repaired"), so the sweep storing it first doesn't
       swallow the line the failure notice promised. Tombstones a native
       entity never collects are deleted after STORED_TOMBSTONE_DAYS.
-    - "refused": Pinecone kept refusing it for a reason other than the
-      network (MAX_STORE_ATTEMPTS tries). No longer retried; the record is
-      kept for the researcher's repair, and the entity is told once
-      (`reported_at`).
+    - "refused": Pinecone answered MAX_STORE_REFUSALS times that the
+      record itself is wrong (`refusals`: a 4xx about the request, never
+      the network, a 5xx, a rate limit or an auth problem, which are
+      Pinecone's or the deployment's and retried for as long as they
+      last). No longer retried; the record is kept for the researcher's
+      repair, and the entity is told once (`reported_at`).
     """
 
     __tablename__ = "pending_memory_stores"
@@ -56,6 +58,7 @@ class PendingMemoryStore(Base):
     first_failed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     attempts: Mapped[int] = mapped_column(Integer, default=1)
+    refusals: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str] = mapped_column(Text, default="")
     state: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
     state_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)

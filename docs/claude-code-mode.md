@@ -1267,10 +1267,15 @@ conversations and quiet rooms. A pass first drops every queued row whose
 message was deleted or has changed since (across the whole queue, since it
 costs no network), so nothing is stored with old text and a deleted
 message's words never wait in the table. Rows go least recently tried
-first; a network failure ends the pass, any other failure moves on to the
-next row, so one record Pinecone refuses (one over its size limit, say)
-never holds up the rest, and after `MAX_STORE_ATTEMPTS` (5) such a row is
+first. Pinecone answering that the record itself is wrong (a 4xx other
+than 401, 403, 408 and 429; `is_record_refusal`) moves on to the next row,
+so one record Pinecone refuses (one over its size limit, say) never holds
+up the rest, and after `MAX_STORE_REFUSALS` (5) such answers the row is
 marked `refused`, kept for the researcher's repair, and no longer retried.
+Anything else, the network or Pinecone's own trouble (a 5xx, a rate limit,
+the key), ends the pass and never counts, so an incident however long
+leaves its rows pending, and they land when it is over. An index that
+can't be opened skips that entity's rows for the pass, uncounted.
 A row that lands becomes a tombstone with its record cleared, kept until a
 prompt of its entity reports it (`take_index_reports`): whoever stored it,
 the prompt or the sweep, the prompt says so, which is what keeps the
@@ -1285,7 +1290,7 @@ queued message clears its row. The hook prints:
   are stored now (<ids>).` — including the Stop hook's assistant rows, whose
   own failure has no line to the entity until this one.
 - `[HERE I AM] MEMORY INDEX GAVE UP on N earlier messages (<ids>): Pinecone
-  kept refusing to store them (…), and not for want of a connection. …` —
+  kept refusing to store them (…): an answer about the record itself, …` —
   once, for rows marked `refused`.
 - `[HERE I AM] N earlier messages are still waiting to be stored in the
   memory index (last error: …); later prompts retry.`

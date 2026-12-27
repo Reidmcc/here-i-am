@@ -602,10 +602,11 @@ def index_notices(body: dict, human_id: str = "") -> list:
         lines.append(
             f"[HERE I AM] MEMORY INDEX GAVE UP on {len(refused)} earlier {plural} "
             f"({_short_ids(refused)}): Pinecone kept refusing to store "
-            f"{'it' if len(refused) == 1 else 'them'}{detail}, and not for want of "
-            "a connection. In the archive word for word, but recall by meaning "
-            "won't find them until the researcher repairs them "
-            "(rebuild-vectors with message_ids). Said once; worth telling Pseudo."
+            f"{'it' if len(refused) == 1 else 'them'}{detail}: an answer about the "
+            "record itself, not the network or Pinecone's own trouble. In the "
+            "archive word for word, but recall by meaning won't find them until "
+            "the researcher repairs them (rebuild-vectors with message_ids). "
+            "Said once; worth telling the researcher."
         )
     queued_elsewhere = pending - len(failed)
     if queued_elsewhere > 0:

@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pinecone import Pinecone
+from pinecone.exceptions import PineconeApiException, ServiceException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -43,7 +44,7 @@ from app.database import get_db
 from app.main import app
 from app.models import Conversation, Message, MessageRole, PendingMemoryStore
 from app.services.memory_service import (
-    MAX_STORE_ATTEMPTS,
+    MAX_STORE_REFUSALS,
     STORED_TOMBSTONE_DAYS,
     MemoryService,
     describe_pinecone_error,
@@ -239,6 +240,7 @@ class FakeIndex:
     def __init__(self, failures=0):
         self.failures = failures
         self.refused = set()
+        self.status = None  # an HTTP status every upsert answers with
         self.records = {}
         self.upserts = 0
 
@@ -247,9 +249,16 @@ class FakeIndex:
         if self.failures > 0:
             self.failures -= 1
             raise ConnectionResetError(104, "Connection reset by peer")
+        if self.status:
+            # Pinecone answering about itself: an outage, a rate limit
+            raise (ServiceException if self.status >= 500 else PineconeApiException)(
+                status=self.status, reason="Service Unavailable"
+            )
         for record in records:
             if record["_id"] in self.refused:
-                raise ValueError("400 Bad Request: metadata size exceeds the limit")
+                raise PineconeApiException(
+                    status=400, reason="Bad Request: metadata size exceeds the limit"
+                )
         for record in records:
             self.records[record["_id"]] = dict(record)
 
@@ -375,12 +384,12 @@ class TestQueue:
         assert result["stored"] == [str(ordinary.id)]
         assert str(ordinary.id) in fake_index.records
 
-        # After MAX_STORE_ATTEMPTS it is given up on, and said once
-        for _ in range(MAX_STORE_ATTEMPTS):
+        # After MAX_STORE_REFUSALS it is given up on, and said once
+        for _ in range(MAX_STORE_REFUSALS):
             result = await memory_service.retry_pending_stores(db_session, "test-entity")
         row = await db_session.get(PendingMemoryStore, (str(refused.id), "test-entity"))
         assert row.state == "refused"
-        assert row.attempts == MAX_STORE_ATTEMPTS
+        assert row.refusals == MAX_STORE_REFUSALS
         assert row.record["text"] == "the record Pinecone will never take"
         assert await memory_service.count_pending_stores(db_session) == 0
         upserts = fake_index.upserts
@@ -393,6 +402,59 @@ class TestQueue:
         assert report["repaired"] == [str(ordinary.id)]
         again = await memory_service.take_index_reports(db_session, "test-entity")
         assert again["refused"] == []
+
+    @pytest.mark.parametrize("status", [503, 500, 429, 401, 403, 408])
+    async def test_a_pinecone_incident_never_turns_rows_into_refused(
+        self, db_session, fake_index, status
+    ):
+        message = await _message(db_session, "an ordinary message, stored during the incident")
+        fake_index.status = status
+        await _store(db_session, message)
+        for _ in range(MAX_STORE_REFUSALS * 2):
+            await memory_service.retry_pending_stores(db_session)
+        row = await db_session.get(PendingMemoryStore, (str(message.id), "test-entity"))
+        assert row.state == "pending"
+        assert row.refusals == 0
+        assert row.attempts == 1 + MAX_STORE_REFUSALS * 2
+
+        fake_index.status = None  # Pinecone is back
+        result = await memory_service.retry_pending_stores(db_session)
+        assert result["stored"] == [str(message.id)]
+        assert str(message.id) in fake_index.records
+
+    async def test_an_incident_ends_the_pass(self, db_session, fake_index):
+        first = await _message(db_session, "first")
+        second = await _message(db_session, "second")
+        fake_index.status = 503
+        await _store(db_session, first)
+        await _store(db_session, second)
+        upserts = fake_index.upserts
+        result = await memory_service.retry_pending_stores(db_session)
+        assert result["failed"] == [str(first.id)]
+        assert fake_index.upserts == upserts + 1  # the second was not tried
+
+    async def test_an_index_that_wont_open_is_never_counted(
+        self, db_session, fake_index, monkeypatch
+    ):
+        message = await _message(db_session)
+        fake_index.failures = 1
+        await _store(db_session, message)
+        monkeypatch.setattr(memory_service, "get_index", lambda entity_id=None: None)
+        for _ in range(MAX_STORE_REFUSALS * 2):
+            await memory_service.retry_pending_stores(db_session)
+        row = await db_session.get(PendingMemoryStore, (str(message.id), "test-entity"))
+        assert row.state == "pending"
+        assert row.refusals == 0
+        assert row.last_error == "could not open the Pinecone index"
+
+    def test_what_counts_as_the_records_fault(self):
+        from app.services.memory_service import is_record_refusal
+
+        assert is_record_refusal(PineconeApiException(status=400, reason="Bad Request"))
+        assert is_record_refusal(PineconeApiException(status=413, reason="Too Large"))
+        for status in (401, 403, 408, 429, 500, 503):
+            assert not is_record_refusal(PineconeApiException(status=status, reason="x"))
+        assert not is_record_refusal(ConnectionResetError(104, "reset"))
 
     async def test_a_deleted_message_is_dropped(self, db_session, fake_index):
         message = await _message(db_session)
@@ -429,7 +491,7 @@ class TestQueue:
         message = await _message(db_session)
         fake_index.refused.add(str(message.id))
         await _store(db_session, message)
-        for _ in range(MAX_STORE_ATTEMPTS):
+        for _ in range(MAX_STORE_REFUSALS):
             await memory_service.retry_pending_stores(db_session)
         await db_session.delete(message)
         await db_session.commit()
@@ -658,7 +720,7 @@ class TestRetrieveReport:
         message = await _message(db_session, "too large for the index")
         fake_index.refused.add(str(message.id))
         await _store(db_session, message)
-        for _ in range(MAX_STORE_ATTEMPTS):
+        for _ in range(MAX_STORE_REFUSALS):
             await memory_service.retry_pending_stores(db_session)
         session_id = str(uuid.uuid4())
         body = (await client.post(
@@ -746,6 +808,7 @@ class TestHookLines:
         assert "MEMORY INDEX GAVE UP on 1 earlier message (99999999)" in out
         assert "(400 Bad Request)" in out
         assert "rebuild-vectors with message_ids" in out
+        assert "worth telling the researcher" in out
 
     def test_a_clean_turn_says_nothing_about_the_index(self):
         out = run_hook({
@@ -820,7 +883,7 @@ class TestOnlyMissing:
         message = await _message(db_session, "refused, then repaired by hand")
         fake_index.refused.add(str(message.id))
         await _store(db_session, message)
-        for _ in range(MAX_STORE_ATTEMPTS):
+        for _ in range(MAX_STORE_REFUSALS):
             await memory_service.retry_pending_stores(db_session)
         fake_index.refused.clear()  # the cause is fixed
         service = VectorRebuildService(memory_service=memory_service)

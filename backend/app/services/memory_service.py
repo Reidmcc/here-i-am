@@ -554,9 +554,10 @@ def describe_pinecone_error(error: BaseException) -> str:
 STORE_PENDING = "pending"
 STORE_STORED = "stored"
 STORE_REFUSED = "refused"
-# Tries (the failed store included) before a row Pinecone keeps refusing
-# for a reason other than the network is given up on
-MAX_STORE_ATTEMPTS = 5
+# Answers that the record itself is wrong (the failed store's included)
+# before a queued row is given up on. Only those count: see
+# is_record_refusal
+MAX_STORE_REFUSALS = 5
 # How long a stored row waits for a Claude Code prompt to report it
 STORED_TOMBSTONE_DAYS = 7
 
@@ -578,6 +579,38 @@ def is_network_failure(error: BaseException) -> bool:
         if isinstance(link, OSError) or type(link).__name__ in _NETWORK_FAILURE_NAMES:
             return True
     return False
+
+
+# HTTP answers about Pinecone or the deployment, not the record: a timeout,
+# a rate limit, the key. Every 5xx is in the same class.
+_NOT_THE_RECORD_STATUSES = {401, 403, 408, 429}
+
+
+def pinecone_status(error: BaseException) -> Optional[int]:
+    """The HTTP status Pinecone answered with, when the error carries one."""
+    for link in _exception_chain(error):
+        status = getattr(link, "status", None)
+        if isinstance(status, int) and 100 <= status <= 599:
+            return status
+    return None
+
+
+def is_record_refusal(error: BaseException) -> bool:
+    """
+    True when Pinecone's answer says the record itself is wrong, so trying
+    it again unchanged will fail again: a 4xx about the request (400, 413,
+    422, ...). False for the network, a 5xx, a rate limit or an auth
+    failure, which are Pinecone's or the deployment's and pass; a queued
+    store waits those out however long they last. An error with no status
+    and no network cause (the client refusing the record before sending it)
+    counts as the record's.
+    """
+    if is_network_failure(error):
+        return False
+    status = pinecone_status(error)
+    if status is None:
+        return True
+    return 400 <= status < 500 and status not in _NOT_THE_RECORD_STATUSES
 
 
 async def run_pinecone(fn, *args, **kwargs):
@@ -802,7 +835,9 @@ class MemoryService:
                 f"Error storing memory {str(message_id)[:8]}... "
                 f"(entity={entity_id}): {error}"
             )
-            await self._queue_pending_store(db, record, entity_id, error)
+            await self._queue_pending_store(
+                db, record, entity_id, error, refusal=is_record_refusal(e)
+            )
             return False
 
     @staticmethod
@@ -868,6 +903,7 @@ class MemoryService:
         record: Dict[str, Any],
         entity_id: Optional[str],
         error: str,
+        refusal: bool = False,
     ) -> None:
         """Keep a failed store's record for retry_pending_stores. Never
         raises: a failure to queue is logged loudly, and the caller's own
@@ -894,6 +930,7 @@ class MemoryService:
                         first_failed_at=now,
                         last_attempt_at=now,
                         attempts=1,
+                        refusals=1 if refusal else 0,
                         last_error=error[:1000],
                         state=STORE_PENDING,
                     )
@@ -905,6 +942,8 @@ class MemoryService:
                 existing.content_hash = self._content_hash(content)
                 existing.last_attempt_at = now
                 existing.attempts = (existing.attempts or 0) + 1
+                # A new record (an edit): its own refusals start over
+                existing.refusals = 1 if refusal else 0
                 existing.last_error = error[:1000]
                 existing.state = STORE_PENDING
                 existing.state_at = None
@@ -1010,11 +1049,14 @@ class MemoryService:
         that counts.
 
         A stored row becomes a tombstone (state stored, record cleared)
-        for take_index_reports to report. A network failure stops the pass,
-        since the next row would meet the same network; any other failure
-        moves on, so one record Pinecone refuses never holds up the rest,
-        and after MAX_STORE_ATTEMPTS tries such a row is marked refused and
-        no longer retried.
+        for take_index_reports to report. A failure that isn't the record's
+        stops the pass, since the next row would meet the same trouble; a
+        refusal of the record moves on, so one record Pinecone refuses
+        never holds up the rest,
+        and after MAX_STORE_REFUSALS answers that the record itself is
+        wrong (is_record_refusal) such a row is marked refused and no longer
+        retried. The network and Pinecone's own trouble (a 5xx, a rate
+        limit, the key) end the pass and never count toward that.
 
         Returns {"stored": [ids], "dropped": [ids], "failed": [ids],
         "refused": [ids], "error": str, "remaining": int}: failed holds the
@@ -1041,12 +1083,20 @@ class MemoryService:
             query = query.where(PendingMemoryStore.entity_id == str(entity_id))
         pending = (await db.execute(query.limit(max(limit, 0)))).scalars().all()
 
+        unopened: Set[str] = set()
         for row in pending:
+            if row.entity_id in unopened:
+                continue
             index = self.get_index(row.entity_id)
             error = ""
-            network = False
+            refusal = False
             if index is None:
+                # Opening an index can be a network call (an entity with no
+                # host) or a configuration problem; neither is the record's,
+                # so it is never counted, and the entity's other rows wait
+                # for the next pass while other entities' go ahead
                 error = "could not open the Pinecone index"
+                unopened.add(row.entity_id)
             else:
                 try:
                     await run_pinecone(
@@ -1054,7 +1104,7 @@ class MemoryService:
                     )
                 except Exception as e:
                     error = describe_pinecone_error(e)
-                    network = is_network_failure(e)
+                    refusal = is_record_refusal(e)
 
             now = datetime.utcnow()
             row.attempts = (row.attempts or 0) + 1
@@ -1074,15 +1124,17 @@ class MemoryService:
 
             row.last_error = error[:1000]
             result["error"] = error
-            if not network and row.attempts >= MAX_STORE_ATTEMPTS:
+            if refusal:
+                row.refusals = (row.refusals or 0) + 1
+            if refusal and row.refusals >= MAX_STORE_REFUSALS:
                 row.state = STORE_REFUSED
                 row.state_at = now
                 result["refused"].append(row.message_id)
                 logger.error(
                     f"[MEMORY] Gave up on queued store {row.message_id[:8]}... "
-                    f"(entity={row.entity_id}) after {row.attempts} tries: {error}. "
-                    "It is in the archive but not the index; repair it with "
-                    "rebuild-vectors once the cause is fixed"
+                    f"(entity={row.entity_id}) after Pinecone refused it "
+                    f"{row.refusals} times: {error}. It is in the archive but not "
+                    "the index; repair it with rebuild-vectors once the cause is fixed"
                 )
             else:
                 result["failed"].append(row.message_id)
@@ -1091,7 +1143,11 @@ class MemoryService:
                     f"(entity={row.entity_id}) failed again: {error}"
                 )
             await db.commit()
-            if network:
+            if not refusal and index is not None:
+                # The network, or Pinecone itself (a 5xx, a rate limit, the
+                # key): the next row would meet the same, so end the pass.
+                # Least recently tried first keeps this row from being
+                # first in line next time.
                 break
 
         result["remaining"] = await self.count_pending_stores(db, entity_id)
