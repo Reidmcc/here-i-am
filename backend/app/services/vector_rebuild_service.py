@@ -151,11 +151,15 @@ class VectorRebuildService:
         if not self.memory_service.is_configured():
             result["errors"].append("Pinecone not configured")
             return result
-        if wipe_first and (message_ids is not None or created_after is not None):
+        if wipe_first and (
+            message_ids is not None or created_after is not None or only_missing
+        ):
             # A wipe followed by a partial rebuild would empty the index of
-            # everything the filter left out
+            # everything the filter left out (only_missing plans only what
+            # the index held none of before the wipe)
             result["errors"].append(
-                "wipe_first cannot be combined with message_ids or created_after"
+                "wipe_first cannot be combined with message_ids, created_after "
+                "or only_missing"
             )
             return result
 
@@ -356,6 +360,7 @@ class VectorRebuildService:
                         )
                         entity_result["errors"].append(f"Wipe failed: {e}")
 
+                upserted_ids: List[str] = []
                 for i in range(0, len(records), UPSERT_BATCH_SIZE):
                     batch = records[i : i + UPSERT_BATCH_SIZE]
                     try:
@@ -363,6 +368,7 @@ class VectorRebuildService:
                             index.upsert_records, namespace="", records=batch
                         )
                         entity_result["records_upserted"] += len(batch)
+                        upserted_ids.extend(record["_id"] for record in batch)
                     except Exception as e:
                         logger.warning(
                             f"[REBUILD] Batch upsert failed for '{index_name}', "
@@ -374,10 +380,21 @@ class VectorRebuildService:
                                     index.upsert_records, namespace="", records=[record]
                                 )
                                 entity_result["records_upserted"] += 1
+                                upserted_ids.append(record["_id"])
                             except Exception as record_error:
                                 entity_result["errors"].append(
                                     f"Record {record['_id'][:8]}...: {record_error}"
                                 )
+
+                # What the rebuild stored is no longer waiting in the queue
+                # (issue #437), refused rows included: the researcher's
+                # repair is the one a refused row was waiting for
+                try:
+                    await self.memory_service.clear_queued_stores(
+                        db, index_name, upserted_ids
+                    )
+                except Exception as e:
+                    entity_result["errors"].append(f"Could not clear queued stores: {e}")
 
                 logger.info(
                     f"[REBUILD] Entity '{index_name}': upserted "

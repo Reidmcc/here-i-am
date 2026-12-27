@@ -29,7 +29,7 @@ import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -43,6 +43,8 @@ from app.database import get_db
 from app.main import app
 from app.models import Conversation, Message, MessageRole, PendingMemoryStore
 from app.services.memory_service import (
+    MAX_STORE_ATTEMPTS,
+    STORED_TOMBSTONE_DAYS,
     MemoryService,
     describe_pinecone_error,
     memory_service,
@@ -192,7 +194,9 @@ class TestTransportRetry:
     def test_the_policy_retries_any_verb_past_the_pool_size(self):
         policy = pinecone_retry_policy()
         assert policy.allowed_methods is None
-        assert policy.read > 4  # Pinecone's urllib3 pool keeps 4 connections
+        # One retry reaches a fresh connection for a lone call; the rest is a
+        # margin for concurrent calls taking the fresh slot first
+        assert policy.read >= 3
         assert policy.status == 0  # an HTTP error answer is not retried
 
 
@@ -228,10 +232,13 @@ class TestErrorText:
 
 
 class FakeIndex:
-    """A Pinecone index whose upserts fail while `failures` is positive."""
+    """A Pinecone index whose upserts fail with a reset while `failures` is
+    positive, and always refuse the ids in `refused` (as Pinecone answers a
+    record over its size limit)."""
 
     def __init__(self, failures=0):
         self.failures = failures
+        self.refused = set()
         self.records = {}
         self.upserts = 0
 
@@ -241,7 +248,16 @@ class FakeIndex:
             self.failures -= 1
             raise ConnectionResetError(104, "Connection reset by peer")
         for record in records:
+            if record["_id"] in self.refused:
+                raise ValueError("400 Bad Request: metadata size exceeds the limit")
+        for record in records:
             self.records[record["_id"]] = dict(record)
+
+    def delete(self, ids=None, delete_all=False, namespace=None):
+        if delete_all:
+            self.records.clear()
+        for mid in ids or []:
+            self.records.pop(mid, None)
 
     def search(self, namespace, query):
         class Result:
@@ -304,6 +320,7 @@ class TestQueue:
         [row] = await _pending(db_session)
         assert row.message_id == str(message.id)
         assert row.entity_id == "test-entity"
+        assert row.state == "pending"
         assert row.record["text"] == "hello there"
         assert "connection to Pinecone dropped" in row.last_error
 
@@ -311,9 +328,20 @@ class TestQueue:
         assert result["stored"] == [str(message.id)]
         assert result["remaining"] == 0
         assert fake_index.records[str(message.id)]["role"] == "human"
-        assert await _pending(db_session) == []
+        # A tombstone waits for a prompt to report it, holding no words
+        [row] = await _pending(db_session)
+        assert row.state == "stored"
+        assert row.record == {}
 
-    async def test_a_store_that_keeps_failing_stays_queued(self, db_session, fake_index):
+        report = await memory_service.take_index_reports(db_session, "test-entity")
+        assert report["repaired"] == [str(message.id)]
+        assert await _pending(db_session) == []
+        report = await memory_service.take_index_reports(db_session, "test-entity")
+        assert report["repaired"] == []
+
+    async def test_a_network_failure_stops_the_pass_and_the_row_goes_to_the_back(
+        self, db_session, fake_index
+    ):
         first = await _message(db_session, "first")
         second = await _message(db_session, "second")
         fake_index.failures = 3
@@ -321,7 +349,7 @@ class TestQueue:
         await _store(db_session, second)
 
         result = await memory_service.retry_pending_stores(db_session, "test-entity")
-        # Stops at the first failure: the next would meet the same network
+        # The next row would meet the same network
         assert result["failed"] == [str(first.id)]
         assert result["stored"] == []
         assert result["remaining"] == 2
@@ -329,9 +357,42 @@ class TestQueue:
         row = await db_session.get(PendingMemoryStore, (str(first.id), "test-entity"))
         assert row.attempts == 2
 
+        # Least recently tried first: the one just tried waits its turn
         result = await memory_service.retry_pending_stores(db_session, "test-entity")
-        assert result["stored"] == [str(first.id), str(second.id)]
+        assert result["stored"] == [str(second.id), str(first.id)]
         assert result["remaining"] == 0
+
+    async def test_one_refused_record_never_blocks_the_rest(self, db_session, fake_index):
+        refused = await _message(db_session, "the record Pinecone will never take")
+        ordinary = await _message(db_session, "an ordinary message that hit a reset")
+        fake_index.refused.add(str(refused.id))
+        await _store(db_session, refused)
+        fake_index.failures = 1
+        await _store(db_session, ordinary)
+
+        result = await memory_service.retry_pending_stores(db_session, "test-entity")
+        assert result["failed"] == [str(refused.id)]
+        assert result["stored"] == [str(ordinary.id)]
+        assert str(ordinary.id) in fake_index.records
+
+        # After MAX_STORE_ATTEMPTS it is given up on, and said once
+        for _ in range(MAX_STORE_ATTEMPTS):
+            result = await memory_service.retry_pending_stores(db_session, "test-entity")
+        row = await db_session.get(PendingMemoryStore, (str(refused.id), "test-entity"))
+        assert row.state == "refused"
+        assert row.attempts == MAX_STORE_ATTEMPTS
+        assert row.record["text"] == "the record Pinecone will never take"
+        assert await memory_service.count_pending_stores(db_session) == 0
+        upserts = fake_index.upserts
+        await memory_service.retry_pending_stores(db_session, "test-entity")
+        assert fake_index.upserts == upserts  # no longer retried
+
+        report = await memory_service.take_index_reports(db_session, "test-entity")
+        assert report["refused"] == [str(refused.id)]
+        assert "metadata size exceeds the limit" in report["refused_error"]
+        assert report["repaired"] == [str(ordinary.id)]
+        again = await memory_service.take_index_reports(db_session, "test-entity")
+        assert again["refused"] == []
 
     async def test_a_deleted_message_is_dropped(self, db_session, fake_index):
         message = await _message(db_session)
@@ -343,6 +404,36 @@ class TestQueue:
         result = await memory_service.retry_pending_stores(db_session)
         assert result["dropped"] == [str(message.id)]
         assert fake_index.records == {}
+        assert await _pending(db_session) == []
+
+    async def test_a_deleted_message_does_not_wait_behind_a_failing_row(
+        self, db_session, fake_index
+    ):
+        # The words of a message deleted while queued leave at once, even
+        # when the pass never reaches its row
+        blocker = await _message(db_session, "tried first, meets the outage")
+        deleted = await _message(db_session, "deleted while it waited")
+        fake_index.failures = 10
+        await _store(db_session, blocker)
+        await _store(db_session, deleted)
+        await db_session.delete(deleted)
+        await db_session.commit()
+
+        result = await memory_service.retry_pending_stores(db_session, limit=1)
+        assert result["dropped"] == [str(deleted.id)]
+        assert [row.message_id for row in await _pending(db_session)] == [str(blocker.id)]
+
+    async def test_a_refused_row_of_a_deleted_message_is_dropped(
+        self, db_session, fake_index
+    ):
+        message = await _message(db_session)
+        fake_index.refused.add(str(message.id))
+        await _store(db_session, message)
+        for _ in range(MAX_STORE_ATTEMPTS):
+            await memory_service.retry_pending_stores(db_session)
+        await db_session.delete(message)
+        await db_session.commit()
+        await memory_service.retry_pending_stores(db_session)
         assert await _pending(db_session) == []
 
     async def test_a_changed_message_is_not_stored_with_its_old_text(
@@ -385,6 +476,108 @@ class TestQueue:
             entity_id="test-entity",
         ) is False
         assert await _pending(db_session) == []
+
+
+class TestSweep:
+    async def test_one_pass_stores_every_entitys_queue(
+        self, db_session, test_engine, fake_index
+    ):
+        from app.main import repair_memory_index_once
+
+        message = await _message(db_session)
+        fake_index.failures = 1
+        await _store(db_session, message)
+        maker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+
+        result = await repair_memory_index_once(maker)
+        assert result["stored"] == [str(message.id)]
+        assert str(message.id) in fake_index.records
+
+    async def test_an_uncollected_tombstone_goes_after_a_week(
+        self, db_session, test_engine, fake_index
+    ):
+        from app.main import repair_memory_index_once
+
+        message = await _message(db_session)
+        fake_index.failures = 1
+        await _store(db_session, message)
+        await memory_service.retry_pending_stores(db_session)
+        [row] = await _pending(db_session)
+        row.state_at = datetime.utcnow() - timedelta(days=STORED_TOMBSTONE_DAYS + 1)
+        await db_session.commit()
+
+        maker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+        await repair_memory_index_once(maker)
+        db_session.expire_all()
+        assert await _pending(db_session) == []
+
+
+class TestNativeWiring:
+    """The native routes hand store_memory their session, so a failed
+    store there is queued like a Claude Code one."""
+
+    @pytest.fixture
+    async def native_client(self, test_engine, fake_index, monkeypatch):
+        from app.services import llm_service
+
+        monkeypatch.setattr(llm_service, "count_tokens", lambda text, model=None: len(text) // 4)
+        maker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+
+        async def override_get_db():
+            async with maker() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_get_db
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+        app.dependency_overrides.clear()
+
+    async def test_a_failed_store_in_chat_send_is_queued(
+        self, native_client, db_session, fake_index, monkeypatch
+    ):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from app.routes import chat as chat_routes
+
+        conversation = Conversation(entity_id="test-entity")
+        db_session.add(conversation)
+        await db_session.commit()
+
+        session = MagicMock(entity_id="test-entity", model="test-model")
+        monkeypatch.setattr(chat_routes.session_manager, "get_session", lambda _id: session)
+        monkeypatch.setattr(
+            chat_routes.session_manager,
+            "process_message",
+            AsyncMock(return_value={
+                "content": "a reply", "model": "test-model", "usage": {},
+                "new_memories_retrieved": [], "truncated": False,
+                "total_memories_in_context": 0, "stop_reason": "end_turn",
+            }),
+        )
+        fake_index.failures = 1  # the human message's store
+        response = await native_client.post(
+            "/api/chat/send",
+            json={"conversation_id": str(conversation.id), "message": "hello"},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        [row] = await _pending(db_session)
+        assert row.message_id == str(body["human_message_id"])
+        assert row.record["role"] == "human"
+        assert str(body["message_id"]) in fake_index.records
+
+    async def test_a_failed_store_in_a_message_edit_is_queued(
+        self, native_client, db_session, fake_index
+    ):
+        message = await _message(db_session, "before the edit")
+        fake_index.failures = 1
+        response = await native_client.put(
+            f"/api/messages/{message.id}", json={"content": "after the edit"}
+        )
+        assert response.status_code == 200, response.text
+        [row] = await _pending(db_session)
+        assert row.message_id == str(message.id)
+        assert row.record["text"] == "after the edit"
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +636,41 @@ class TestRetrieveReport:
         )).json()
         assert tick["retrieval_status"] == "skipped"
         assert tick["index_repaired"] == [first["human_message_id"]]
+
+    async def test_the_sweep_storing_it_first_still_gets_said(
+        self, client, fake_index, test_engine
+    ):
+        from app.main import repair_memory_index_once
+
+        session_id = str(uuid.uuid4())
+        fake_index.failures = 1
+        first = (await client.post(
+            "/api/claude-code/retrieve", json={"session_id": session_id, "prompt": "hello"}
+        )).json()
+        maker = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+        await repair_memory_index_once(maker)
+        second = (await client.post(
+            "/api/claude-code/retrieve", json={"session_id": session_id, "prompt": "again"}
+        )).json()
+        assert second["index_repaired"] == [first["human_message_id"]]
+
+    async def test_a_refused_store_is_said_once(self, client, fake_index, db_session):
+        message = await _message(db_session, "too large for the index")
+        fake_index.refused.add(str(message.id))
+        await _store(db_session, message)
+        for _ in range(MAX_STORE_ATTEMPTS):
+            await memory_service.retry_pending_stores(db_session)
+        session_id = str(uuid.uuid4())
+        body = (await client.post(
+            "/api/claude-code/retrieve", json={"session_id": session_id, "prompt": "hello"}
+        )).json()
+        assert body["index_refused"] == [str(message.id)]
+        assert "metadata size" in body["index_refused_error"]
+        assert body["index_pending"] == 0
+        again = (await client.post(
+            "/api/claude-code/retrieve", json={"session_id": session_id, "prompt": "again"}
+        )).json()
+        assert again["index_refused"] == []
 
     async def test_a_store_that_lands_reports_nothing(self, client):
         body = (await client.post(
@@ -510,6 +738,15 @@ class TestHookLines:
         assert "2 earlier messages are still waiting to be stored" in out
         assert "connection to Pinecone dropped (x)" in out
 
+    def test_a_refused_store_is_loud(self):
+        out = run_hook({
+            "context": "", "retrieval_status": "ran", "human_message_id": HUMAN_ID,
+            "index_refused": [EARLIER_ID], "index_refused_error": "400 Bad Request",
+        })
+        assert "MEMORY INDEX GAVE UP on 1 earlier message (99999999)" in out
+        assert "(400 Bad Request)" in out
+        assert "rebuild-vectors with message_ids" in out
+
     def test_a_clean_turn_says_nothing_about_the_index(self):
         out = run_hook({
             "context": "", "retrieval_status": "ran", "human_message_id": HUMAN_ID,
@@ -560,11 +797,35 @@ class TestOnlyMissing:
         )
         assert report["entities"][0]["missing_ids"] == [str(new.id)]
 
-    async def test_a_wipe_refuses_a_filter(self, db_session, fake_index):
+    @pytest.mark.parametrize(
+        "narrowing",
+        [{"message_ids": ["x"]}, {"created_after": datetime(2026, 1, 1)}, {"only_missing": True}],
+    )
+    async def test_a_wipe_refuses_anything_that_narrows_the_plan(
+        self, db_session, fake_index, narrowing
+    ):
+        held = await _message(db_session, "already in the index")
+        fake_index.records[str(held.id)] = {"_id": str(held.id)}
         service = VectorRebuildService(memory_service=memory_service)
         result = await service.rebuild_vectors_from_database(
-            db_session, dry_run=False, wipe_first=True, message_ids=["x"]
+            db_session, dry_run=False, wipe_first=True, **narrowing
         )
         assert result["errors"] == [
-            "wipe_first cannot be combined with message_ids or created_after"
+            "wipe_first cannot be combined with message_ids, created_after "
+            "or only_missing"
         ]
+        assert str(held.id) in fake_index.records  # nothing was wiped
+
+    async def test_a_rebuild_repair_clears_the_queue(self, db_session, fake_index):
+        message = await _message(db_session, "refused, then repaired by hand")
+        fake_index.refused.add(str(message.id))
+        await _store(db_session, message)
+        for _ in range(MAX_STORE_ATTEMPTS):
+            await memory_service.retry_pending_stores(db_session)
+        fake_index.refused.clear()  # the cause is fixed
+        service = VectorRebuildService(memory_service=memory_service)
+        await service.rebuild_vectors_from_database(
+            db_session, dry_run=False, message_ids=[str(message.id)]
+        )
+        assert str(message.id) in fake_index.records
+        assert await _pending(db_session) == []

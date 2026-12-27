@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from pinecone import Pinecone
@@ -480,11 +480,13 @@ DELETE_BATCH_SIZE = 1000
 # POSTs, so the first call after a quiet couple of minutes failed outright.
 # Every data-plane call this app makes is safe to repeat (an upsert is keyed
 # by id, a search reads, a metadata update sets a value), so retry read
-# errors on any verb. Each retry takes another connection from the pool,
-# and a dead one is closed on failure, so the read count is set above the
-# pool's size (Pinecone's urllib3 pool keeps 4): a pool whose every
-# connection went stale drains and the last attempt opens a fresh one.
+# errors on any verb. A connection that fails is closed and an empty slot
+# goes back on top of urllib3's LIFO pool, so a lone call's retry opens a
+# fresh connection; the count beyond one is a margin for concurrent calls
+# (a recorded prompt's store and six searches), where another call can
+# take the fresh slot first and a retry meets the next dead connection.
 # The first retry is immediate; the backoff only spaces out later ones.
+# In an outage a call now takes about 6 s to fail, not 0.
 PINECONE_READ_RETRIES = 5
 PINECONE_CONNECT_RETRIES = 3
 
@@ -546,6 +548,36 @@ def describe_pinecone_error(error: BaseException) -> str:
     if "did you specify the correct index name" in text:
         return f"connection to Pinecone failed ({text})"
     return text
+
+
+# PendingMemoryStore.state values and limits (issue #437)
+STORE_PENDING = "pending"
+STORE_STORED = "stored"
+STORE_REFUSED = "refused"
+# Tries (the failed store included) before a row Pinecone keeps refusing
+# for a reason other than the network is given up on
+MAX_STORE_ATTEMPTS = 5
+# How long a stored row waits for a Claude Code prompt to report it
+STORED_TOMBSTONE_DAYS = 7
+
+# Exceptions that say the request never got an answer from Pinecone: the
+# network, not the record. urllib3 and http.client by name, so a version
+# that moves them doesn't have to be imported to be recognized.
+_NETWORK_FAILURE_NAMES = {
+    "RemoteDisconnected", "IncompleteRead", "ProtocolError", "MaxRetryError",
+    "NewConnectionError", "NameResolutionError", "ConnectTimeoutError",
+    "ReadTimeoutError", "TimeoutError",
+}
+
+
+def is_network_failure(error: BaseException) -> bool:
+    """True when the call failed for want of an answer (a dropped
+    connection, no route, no name, a timeout), not because Pinecone
+    answered with a refusal."""
+    for link in _exception_chain(error):
+        if isinstance(link, OSError) or type(link).__name__ in _NETWORK_FAILURE_NAMES:
+            return True
+    return False
 
 
 async def run_pinecone(fn, *args, **kwargs):
@@ -734,32 +766,17 @@ class MemoryService:
             logger.debug("store_memory: Pinecone not configured")
             return False
 
-        # Create content preview for metadata
-        content_preview = content[:200] if len(content) > 200 else content
-
-        # Use Pinecone's integrated inference - upsert_records passes raw text
-        # and Pinecone generates embeddings using the index's configured model
-        record = {
-            "_id": str(message_id),
-            "text": content,  # Pinecone will embed this using llama-text-embed-v2
-            "conversation_id": str(conversation_id),
-            "created_at": created_at.isoformat(),
-            "role": role,
-            "content_preview": content_preview,
-            "times_retrieved": 0,
-        }
-        # Only set when present — Pinecone metadata fields can't be null
-        if sibling_session:
-            record["sibling_session"] = sibling_session
-        if model:
-            record["model"] = model
-        if revises:
-            record["revises"] = [str(mid) for mid in revises]
-        if cites:
-            record["cites"] = [str(mid) for mid in cites]
-        for key, value in (correspondence or {}).items():
-            if value:
-                record[key] = value.isoformat() if isinstance(value, datetime) else str(value)
+        try:
+            record = self._memory_record(
+                message_id, conversation_id, role, content, created_at,
+                sibling_session=sibling_session, model=model,
+                revises=revises, cites=cites, correspondence=correspondence,
+            )
+        except Exception as e:
+            # A record that can't be built can't be queued either: there is
+            # nothing to send later (no caller does this today)
+            logger.error(f"Error storing memory {str(message_id)[:8]}...: {e}")
+            return False
 
         index = self.get_index(entity_id)
         if index is None:
@@ -787,6 +804,48 @@ class MemoryService:
             )
             await self._queue_pending_store(db, record, entity_id, error)
             return False
+
+    @staticmethod
+    def _memory_record(
+        message_id: str,
+        conversation_id: str,
+        role: str,
+        content: str,
+        created_at: datetime,
+        sibling_session: Optional[str] = None,
+        model: Optional[str] = None,
+        revises: Optional[List[str]] = None,
+        cites: Optional[List[str]] = None,
+        correspondence: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """The Pinecone record store_memory sends."""
+        # Create content preview for metadata
+        content_preview = content[:200] if len(content) > 200 else content
+
+        # Use Pinecone's integrated inference - upsert_records passes raw text
+        # and Pinecone generates embeddings using the index's configured model
+        record = {
+            "_id": str(message_id),
+            "text": content,  # Pinecone will embed this using llama-text-embed-v2
+            "conversation_id": str(conversation_id),
+            "created_at": created_at.isoformat(),
+            "role": role,
+            "content_preview": content_preview,
+            "times_retrieved": 0,
+        }
+        # Only set when present — Pinecone metadata fields can't be null
+        if sibling_session:
+            record["sibling_session"] = sibling_session
+        if model:
+            record["model"] = model
+        if revises:
+            record["revises"] = [str(mid) for mid in revises]
+        if cites:
+            record["cites"] = [str(mid) for mid in cites]
+        for key, value in (correspondence or {}).items():
+            if value:
+                record[key] = value.isoformat() if isinstance(value, datetime) else str(value)
+        return record
 
     # ------------------------------------------------------------------
     # Stores that missed the index (issue #437)
@@ -836,6 +895,7 @@ class MemoryService:
                         last_attempt_at=now,
                         attempts=1,
                         last_error=error[:1000],
+                        state=STORE_PENDING,
                     )
                 )
             else:
@@ -846,6 +906,9 @@ class MemoryService:
                 existing.last_attempt_at = now
                 existing.attempts = (existing.attempts or 0) + 1
                 existing.last_error = error[:1000]
+                existing.state = STORE_PENDING
+                existing.state_at = None
+                existing.reported_at = None
             await db.commit()
             logger.warning(
                 f"[MEMORY] Store of {message_id[:8]}... (entity={index_name}) "
@@ -872,7 +935,8 @@ class MemoryService:
             return []
         rows = await db.execute(
             select(PendingMemoryStore.message_id).where(
-                PendingMemoryStore.message_id.in_(wanted)
+                PendingMemoryStore.message_id.in_(wanted),
+                PendingMemoryStore.state == STORE_PENDING,
             )
         )
         pending = set(rows.scalars().all())
@@ -881,10 +945,53 @@ class MemoryService:
     async def count_pending_stores(
         self, db: AsyncSession, entity_id: Optional[str] = None
     ) -> int:
-        query = select(func.count()).select_from(PendingMemoryStore)
+        """Stores still waiting (state pending), for entity_id when given."""
+        query = select(func.count()).select_from(PendingMemoryStore).where(
+            PendingMemoryStore.state == STORE_PENDING
+        )
         if entity_id:
             query = query.where(PendingMemoryStore.entity_id == str(entity_id))
         return int((await db.execute(query)).scalar() or 0)
+
+    async def drop_stale_pending(
+        self, db: AsyncSession, entity_id: Optional[str]
+    ) -> List[str]:
+        """Drop every pending or refused row whose message is gone or has
+        changed (no network, so the whole queue), and, on a sweep of every
+        entity, tombstones no prompt collected within STORED_TOMBSTONE_DAYS."""
+        query = select(PendingMemoryStore, Message.content).outerjoin(
+            Message, Message.id == PendingMemoryStore.message_id
+        ).where(PendingMemoryStore.state.in_((STORE_PENDING, STORE_REFUSED)))
+        if entity_id:
+            query = query.where(PendingMemoryStore.entity_id == str(entity_id))
+        dropped = []
+        for row, content in (await db.execute(query)).all():
+            if content is not None and self._content_hash(content) == row.content_hash:
+                continue
+            # A message row with NULL content hashes like an empty one, so
+            # None here means the outer join found no message
+            exists = content is not None or (
+                await db.execute(select(Message.id).where(Message.id == row.message_id))
+            ).first() is not None
+            reason = "changed since" if exists else "deleted"
+            logger.info(
+                f"[MEMORY] Dropping queued store of {row.message_id[:8]}... "
+                f"(entity={row.entity_id}): the message was {reason}"
+            )
+            dropped.append(row.message_id)
+            await db.delete(row)
+        if entity_id is None:
+            cutoff = datetime.utcnow() - timedelta(days=STORED_TOMBSTONE_DAYS)
+            old = await db.execute(
+                select(PendingMemoryStore).where(
+                    PendingMemoryStore.state == STORE_STORED,
+                    PendingMemoryStore.state_at < cutoff,
+                )
+            )
+            for row in old.scalars().all():
+                await db.delete(row)
+        await db.commit()
+        return dropped
 
     async def retry_pending_stores(
         self,
@@ -894,47 +1001,50 @@ class MemoryService:
     ) -> Dict[str, Any]:
         """
         Store again the messages that missed the memory index (issue #437),
-        oldest failure first, at most `limit` of them.
+        the least recently tried first, at most `limit` of them.
 
-        A queued message that no longer exists, or whose content has
-        changed since the failed store, is dropped: there is nothing to
-        store, or the newer store (which queued its own record had it
-        failed) is the one that counts. Stops at the first failure, since
-        the next attempt would most likely meet the same network.
+        First every queued message that no longer exists, or whose content
+        has changed since the failed store, is dropped, across the whole
+        queue (it costs no network): there is nothing to store, or the
+        newer store (which queued its own record had it failed) is the one
+        that counts.
+
+        A stored row becomes a tombstone (state stored, record cleared)
+        for take_index_reports to report. A network failure stops the pass,
+        since the next row would meet the same network; any other failure
+        moves on, so one record Pinecone refuses never holds up the rest,
+        and after MAX_STORE_ATTEMPTS tries such a row is marked refused and
+        no longer retried.
 
         Returns {"stored": [ids], "dropped": [ids], "failed": [ids],
-        "error": str, "remaining": int} — remaining counts what is still
-        queued afterwards (for entity_id when given).
+        "refused": [ids], "error": str, "remaining": int}: failed holds the
+        rows that failed this pass and are still pending, refused those
+        this pass gave up on, error the last failure, and remaining what is
+        still pending afterwards (for entity_id when given).
         """
         result: Dict[str, Any] = {
-            "stored": [], "dropped": [], "failed": [], "error": "", "remaining": 0,
+            "stored": [], "dropped": [], "failed": [], "refused": [],
+            "error": "", "remaining": 0,
         }
         if not self.is_configured():
             return result
-        query = select(PendingMemoryStore).order_by(
-            PendingMemoryStore.first_failed_at, PendingMemoryStore.message_id
+        result["dropped"] = await self.drop_stale_pending(db, entity_id)
+
+        query = select(PendingMemoryStore).where(
+            PendingMemoryStore.state == STORE_PENDING
+        ).order_by(
+            PendingMemoryStore.last_attempt_at,
+            PendingMemoryStore.first_failed_at,
+            PendingMemoryStore.message_id,
         )
         if entity_id:
             query = query.where(PendingMemoryStore.entity_id == str(entity_id))
         pending = (await db.execute(query.limit(max(limit, 0)))).scalars().all()
 
         for row in pending:
-            content = (
-                await db.execute(select(Message.content).where(Message.id == row.message_id))
-            ).first()
-            if content is None or self._content_hash(content[0]) != row.content_hash:
-                reason = "deleted" if content is None else "changed since"
-                logger.info(
-                    f"[MEMORY] Dropping queued store of {row.message_id[:8]}... "
-                    f"(entity={row.entity_id}): the message was {reason}"
-                )
-                result["dropped"].append(row.message_id)
-                await db.delete(row)
-                await db.commit()
-                continue
-
             index = self.get_index(row.entity_id)
             error = ""
+            network = False
             if index is None:
                 error = "could not open the Pinecone index"
             else:
@@ -944,31 +1054,120 @@ class MemoryService:
                     )
                 except Exception as e:
                     error = describe_pinecone_error(e)
+                    network = is_network_failure(e)
 
+            now = datetime.utcnow()
+            row.attempts = (row.attempts or 0) + 1
+            row.last_attempt_at = now
             if not error:
                 logger.info(
                     f"[MEMORY] Queued store of {row.message_id[:8]}... "
-                    f"(entity={row.entity_id}) stored on attempt {row.attempts + 1}"
+                    f"(entity={row.entity_id}) stored on attempt {row.attempts}"
                 )
+                row.state = STORE_STORED
+                row.state_at = now
+                row.record = {}  # the words are in the index now; keep no copy
+                row.last_error = ""
                 result["stored"].append(row.message_id)
-                await db.delete(row)
                 await db.commit()
                 continue
 
-            row.attempts = (row.attempts or 0) + 1
-            row.last_attempt_at = datetime.utcnow()
             row.last_error = error[:1000]
-            await db.commit()
-            logger.warning(
-                f"[MEMORY] Retry of queued store {row.message_id[:8]}... "
-                f"(entity={row.entity_id}) failed again: {error}"
-            )
-            result["failed"].append(row.message_id)
             result["error"] = error
-            break
+            if not network and row.attempts >= MAX_STORE_ATTEMPTS:
+                row.state = STORE_REFUSED
+                row.state_at = now
+                result["refused"].append(row.message_id)
+                logger.error(
+                    f"[MEMORY] Gave up on queued store {row.message_id[:8]}... "
+                    f"(entity={row.entity_id}) after {row.attempts} tries: {error}. "
+                    "It is in the archive but not the index; repair it with "
+                    "rebuild-vectors once the cause is fixed"
+                )
+            else:
+                result["failed"].append(row.message_id)
+                logger.warning(
+                    f"[MEMORY] Retry of queued store {row.message_id[:8]}... "
+                    f"(entity={row.entity_id}) failed again: {error}"
+                )
+            await db.commit()
+            if network:
+                break
 
         result["remaining"] = await self.count_pending_stores(db, entity_id)
         return result
+
+    async def last_pending_error(
+        self, db: AsyncSession, entity_id: str, excluding: Sequence[str] = ()
+    ) -> str:
+        """The most recent failure among entity_id's pending stores, leaving
+        out the ids in excluding ("" when there is none)."""
+        query = select(PendingMemoryStore.last_error).where(
+            PendingMemoryStore.entity_id == str(entity_id),
+            PendingMemoryStore.state == STORE_PENDING,
+        )
+        if excluding:
+            query = query.where(PendingMemoryStore.message_id.notin_(list(excluding)))
+        row = (await db.execute(
+            query.order_by(PendingMemoryStore.last_attempt_at.desc()).limit(1)
+        )).first()
+        return (row[0] or "") if row else ""
+
+    async def clear_queued_stores(
+        self, db: AsyncSession, entity_id: str, message_ids: Sequence[str]
+    ) -> None:
+        """Forget queued stores of these messages for entity_id: a repair
+        outside the queue (rebuild-vectors) stored them. Commits."""
+        ids = [str(mid) for mid in message_ids if mid]
+        if not ids:
+            return
+        rows = await db.execute(
+            select(PendingMemoryStore).where(
+                PendingMemoryStore.entity_id == str(entity_id),
+                PendingMemoryStore.message_id.in_(ids),
+                PendingMemoryStore.state != STORE_STORED,
+            )
+        )
+        for row in rows.scalars().all():
+            await db.delete(row)
+        await db.commit()
+
+    async def take_index_reports(
+        self, db: AsyncSession, entity_id: str
+    ) -> Dict[str, Any]:
+        """
+        What the entity hasn't been told yet about its queued stores: the
+        ones stored since (tombstones, deleted as they are taken) and the
+        ones Pinecone kept refusing (marked reported, kept for repair).
+        Whoever stored them, a prompt or the background sweep.
+
+        Returns {"repaired": [ids], "refused": [ids], "refused_error": str}.
+        """
+        report: Dict[str, Any] = {"repaired": [], "refused": [], "refused_error": ""}
+        rows = (await db.execute(
+            select(PendingMemoryStore).where(
+                PendingMemoryStore.entity_id == str(entity_id),
+                or_(
+                    PendingMemoryStore.state == STORE_STORED,
+                    and_(
+                        PendingMemoryStore.state == STORE_REFUSED,
+                        PendingMemoryStore.reported_at.is_(None),
+                    ),
+                ),
+            ).order_by(PendingMemoryStore.state_at, PendingMemoryStore.message_id)
+        )).scalars().all()
+        now = datetime.utcnow()
+        for row in rows:
+            if row.state == STORE_STORED:
+                report["repaired"].append(row.message_id)
+                await db.delete(row)
+            else:
+                report["refused"].append(row.message_id)
+                report["refused_error"] = row.last_error or ""
+                row.reported_at = now
+        if rows:
+            await db.commit()
+        return report
 
     async def search_memories(
         self,

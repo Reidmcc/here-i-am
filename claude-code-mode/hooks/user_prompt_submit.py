@@ -594,6 +594,19 @@ def index_notices(body: dict, human_id: str = "") -> list:
             f"missed it {'is' if len(repaired) == 1 else 'are'} stored now "
             f"({_short_ids(repaired)})."
         )
+    refused = [str(mid) for mid in body.get("index_refused") or [] if mid]
+    if refused:
+        refused_error = str(body.get("index_refused_error") or "").strip()
+        detail = f" ({refused_error})" if refused_error else ""
+        plural = "message" if len(refused) == 1 else "messages"
+        lines.append(
+            f"[HERE I AM] MEMORY INDEX GAVE UP on {len(refused)} earlier {plural} "
+            f"({_short_ids(refused)}): Pinecone kept refusing to store "
+            f"{'it' if len(refused) == 1 else 'them'}{detail}, and not for want of "
+            "a connection. In the archive word for word, but recall by meaning "
+            "won't find them until the researcher repairs them "
+            "(rebuild-vectors with message_ids). Said once; worth telling Pseudo."
+        )
     queued_elsewhere = pending - len(failed)
     if queued_elsewhere > 0:
         plural = "message is" if queued_elsewhere == 1 else "messages are"

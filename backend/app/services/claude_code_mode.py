@@ -2516,12 +2516,16 @@ class IndexOutcome:
     """What /retrieve reports about the memory index (issue #437).
 
     failed: rows recorded by this call whose store missed the index (they
-    are queued). repaired: queued rows of this entity stored by this call.
-    pending: rows of this entity still queued afterwards, and error the
-    last failure among them."""
+    are queued). repaired: earlier queued rows of this entity stored since
+    the entity was last told, by this call or the background sweep.
+    refused: rows Pinecone kept refusing for a reason other than the
+    network, said once. pending: rows of this entity still queued, error
+    the latest failure among them (this call's own left out)."""
 
     failed: List[str] = field(default_factory=list)
     repaired: List[str] = field(default_factory=list)
+    refused: List[str] = field(default_factory=list)
+    refused_error: str = ""
     pending: int = 0
     error: str = ""
 
@@ -2530,10 +2534,11 @@ async def index_outcome(
     db: AsyncSession, entity: EntityConfig, recorded_ids: List[str]
 ) -> IndexOutcome:
     """
-    Which of recorded_ids missed the memory index, and a retry of this
-    entity's queued stores (issue #437). Never raises: the rows are already
-    committed, so a failure here is reported, not turned into a 500 that
-    would make the hook say NOT recorded.
+    Which of recorded_ids missed the memory index, a retry of this
+    entity's queued stores, and what the entity hasn't been told yet
+    (issue #437). Never raises: the rows are already committed, so a
+    failure here is reported, not turned into a 500 that would make the
+    hook say NOT recorded.
 
     The retry is skipped when one of this call's own stores just failed:
     the client already retried that connection, and the queue would meet
@@ -2545,16 +2550,17 @@ async def index_outcome(
     try:
         outcome.failed = await memory_service.pending_store_ids(db, recorded_ids)
         if not outcome.failed:
-            repair = await memory_service.retry_pending_stores(
+            await memory_service.retry_pending_stores(
                 db, entity_id=entity.index_name, limit=INDEX_REPAIR_PER_PROMPT
             )
-            outcome.repaired = repair["stored"]
-            outcome.pending = repair["remaining"]
-            outcome.error = repair["error"]
-        else:
-            outcome.pending = await memory_service.count_pending_stores(
-                db, entity.index_name
-            )
+        reports = await memory_service.take_index_reports(db, entity.index_name)
+        outcome.repaired = reports["repaired"]
+        outcome.refused = reports["refused"]
+        outcome.refused_error = reports["refused_error"]
+        outcome.pending = await memory_service.count_pending_stores(db, entity.index_name)
+        outcome.error = await memory_service.last_pending_error(
+            db, entity.index_name, excluding=outcome.failed
+        )
     except Exception as e:
         logger.exception(f"[CC MODE] Memory index check failed: {e}")
         outcome.error = f"the index check itself failed: {e.__class__.__name__}: {e}"[:300]

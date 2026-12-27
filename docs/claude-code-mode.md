@@ -1261,11 +1261,22 @@ caller's session queues a failed store (`PendingMemoryStore`: the exact
 record it sent, and a hash of the row's content), `/retrieve` reports which
 of its rows missed the index (`index_store_failed`), retries up to
 `INDEX_REPAIR_PER_PROMPT` (5) of the entity's queued stores on every call,
-ticks included, unless its own store just failed (`index_repaired`,
-`index_pending`, `index_error`), and a background sweep
+ticks included, unless its own store just failed, and a background sweep
 (`MEMORY_INDEX_REPAIR_INTERVAL_SECONDS`, 600; 0 = off) covers native
-conversations and quiet rooms. A queued row whose message was deleted, or
-whose content changed since, is dropped, never stored with old text. The hook prints:
+conversations and quiet rooms. A pass first drops every queued row whose
+message was deleted or has changed since (across the whole queue, since it
+costs no network), so nothing is stored with old text and a deleted
+message's words never wait in the table. Rows go least recently tried
+first; a network failure ends the pass, any other failure moves on to the
+next row, so one record Pinecone refuses (one over its size limit, say)
+never holds up the rest, and after `MAX_STORE_ATTEMPTS` (5) such a row is
+marked `refused`, kept for the researcher's repair, and no longer retried.
+A row that lands becomes a tombstone with its record cleared, kept until a
+prompt of its entity reports it (`take_index_reports`): whoever stored it,
+the prompt or the sweep, the prompt says so, which is what keeps the
+failure line's promise below true (an uncollected tombstone, a native
+entity's, goes after `STORED_TOMBSTONE_DAYS`, 7). A rebuild that stores a
+queued message clears its row. The hook prints:
 
 - `[HERE I AM] MEMORY INDEX STORE FAILED for this prompt (<id>). It IS
   recorded in the archive word for word (memory_read and memory_find see
@@ -1273,6 +1284,9 @@ whose content changed since, is dropped, never stored with old text. The hook pr
 - `[HERE I AM] Memory index repaired: N earlier messages that had missed it
   are stored now (<ids>).` — including the Stop hook's assistant rows, whose
   own failure has no line to the entity until this one.
+- `[HERE I AM] MEMORY INDEX GAVE UP on N earlier messages (<ids>): Pinecone
+  kept refusing to store them (…), and not for want of a connection. …` —
+  once, for rows marked `refused`.
 - `[HERE I AM] N earlier messages are still waiting to be stored in the
   memory index (last error: …); later prompts retry.`
 
@@ -1283,9 +1297,13 @@ connections after about two quiet minutes, and urllib3's default retry
 never repeats a POST once the request was sent, so the first upsert or
 search after a pause failed (the search wrapped as "Failed to connect; did
 you specify the correct index name?"). `memory_service.pinecone_retry_policy`
-now retries read errors on any verb, more times than the client's pool
-holds connections, so a pool of dead ones drains; every data-plane call the
-app makes is idempotent. The queue is for what still fails. Rows that
+now retries read errors on any verb; every data-plane call the app makes is
+idempotent. A connection that fails is closed and an empty slot goes back
+on top of urllib3's LIFO pool, so one retry reaches a fresh connection for
+a lone call; the count (5) is a margin for concurrent calls taking the
+fresh slot first. In an outage a call now takes about 6 s to fail, so a
+`/retrieve` with letters spends about 12 s plus 6 s a letter before it
+answers, inside the hook's read deadline. The queue is for what still fails. Rows that
 missed the index before the queue existed are found by
 `POST /api/memories/rebuild-vectors` with `only_missing: true` (a dry run
 lists each entity's `missing_ids`) and repaired by the same call with
@@ -2392,7 +2410,10 @@ conversation on first contact; `/session-start` and `/session-end` never do
   `{conversation_id, human_message_id, context, memories_retrieved,
   context_summary, new_sibling_reflections, peer_message_ids,
   retrieval_status, retrieval_error, already_in_context,
-  in_context_reflections_skipped, rooms_notice, rooms_error}` — the
+  in_context_reflections_skipped, rooms_notice, rooms_error,
+  index_store_failed, index_repaired, index_refused, index_refused_error,
+  index_pending, index_error}` (the `index_*` fields: issue #437, under
+  "Recorded is not the same as findable by meaning" above) — the
   summary is the compact inline stand-in the hook prints when it has to
   spill an oversized `context`; the sibling count backs the mailbox flag
   (see Memory above). `peer_messages` is a list of `{content, sender?,

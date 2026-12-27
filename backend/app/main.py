@@ -158,28 +158,42 @@ async def warn_auth_setup():
         logging.getLogger("app.main").warning(f"[AUTH] Could not check the auth setup: {e}")
 
 
+async def repair_memory_index_once(session_maker=async_session_maker) -> dict:
+    """One pass of the background repair (issue #437): every entity's
+    queued stores, and the cleanup of stale queue rows. Returns
+    retry_pending_stores' result (an empty one when nothing was queued)."""
+    async with session_maker() as db:
+        if await memory_service.count_pending_stores(db) == 0:
+            # Still sweep stale rows (a deleted message's refused record,
+            # an uncollected tombstone): it costs no network
+            await memory_service.drop_stale_pending(db, None)
+            return {"stored": [], "dropped": [], "failed": [], "refused": [],
+                    "error": "", "remaining": 0}
+        result = await memory_service.retry_pending_stores(db, limit=50)
+    if result["stored"] or result["failed"] or result["dropped"] or result["refused"]:
+        logging.getLogger("app.main").info(
+            f"[MEMORY] Index repair: {len(result['stored'])} stored, "
+            f"{len(result['refused'])} refused, {len(result['dropped'])} dropped, "
+            f"{result['remaining']} still queued"
+            + (f" (last error: {result['error']})" if result["error"] else "")
+        )
+    return result
+
+
 async def repair_memory_index_forever(interval_seconds: int) -> None:
     """Store again, every interval, the messages that missed the memory
     index (issue #437). Claude Code prompts retry their own entity's queue
     as they arrive; this covers native conversations and quiet rooms."""
-    log = logging.getLogger("app.main")
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            async with async_session_maker() as db:
-                if await memory_service.count_pending_stores(db) == 0:
-                    continue
-                result = await memory_service.retry_pending_stores(db, limit=50)
-            if result["stored"] or result["failed"] or result["dropped"]:
-                log.info(
-                    f"[MEMORY] Index repair: {len(result['stored'])} stored, "
-                    f"{len(result['dropped'])} dropped, {result['remaining']} still queued"
-                    + (f" (last error: {result['error']})" if result["error"] else "")
-                )
+            await repair_memory_index_once()
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.warning(f"[MEMORY] Index repair sweep failed: {e}")
+            logging.getLogger("app.main").warning(
+                f"[MEMORY] Index repair sweep failed: {e}"
+            )
 
 
 @asynccontextmanager

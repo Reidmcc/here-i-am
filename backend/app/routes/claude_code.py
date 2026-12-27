@@ -306,11 +306,16 @@ class RetrieveResponse(BaseModel):
     adoption_notice: str = ""
     # The memory index (issue #437). index_store_failed: ids recorded by
     # this call that are in the archive but missed the index (queued for
-    # retry). index_repaired: earlier queued rows of this entity stored by
-    # this call. index_pending: rows of this entity still queued, with the
-    # last error among them in index_error.
+    # retry). index_repaired: earlier queued rows of this entity stored
+    # since it was last told, by this call or the background sweep.
+    # index_refused: rows Pinecone kept refusing (not the network), told
+    # once, with index_refused_error. index_pending: rows of this entity
+    # still queued, with the latest failure among the earlier ones in
+    # index_error.
     index_store_failed: List[str] = []
     index_repaired: List[str] = []
+    index_refused: List[str] = []
+    index_refused_error: str = ""
     index_pending: int = 0
     index_error: str = ""
 
@@ -861,6 +866,8 @@ def _index_fields(index: "cc.IndexOutcome") -> Dict[str, object]:
     return {
         "index_store_failed": index.failed,
         "index_repaired": index.repaired,
+        "index_refused": index.refused,
+        "index_refused_error": index.refused_error,
         "index_pending": index.pending,
         "index_error": index.error,
     }

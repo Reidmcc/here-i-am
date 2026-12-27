@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 from sqlalchemy import JSON, DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -25,9 +26,23 @@ class PendingMemoryStore(Base):
     time: a row whose content has changed since (an edit, which stores its
     own record) is dropped rather than overwritten with the old text.
 
-    No foreign key, on purpose: the retry checks that the message still
-    exists and drops the row otherwise, so deleting a message or a
-    conversation never has to know about this table.
+    No foreign key, on purpose: every retry pass first checks each pending
+    row's message (no network, so the whole queue every time) and drops the
+    rows whose message is gone or has changed, so deleting a message or a
+    conversation never has to know about this table, and a deleted
+    message's words don't wait here behind a row that keeps failing.
+
+    `state` says where the row is:
+    - "pending": waiting to be stored.
+    - "stored": a later attempt landed. The record is cleared and the row
+      kept as a tombstone until a Claude Code prompt of its entity reports
+      it ("Memory index repaired"), so the sweep storing it first doesn't
+      swallow the line the failure notice promised. Tombstones a native
+      entity never collects are deleted after STORED_TOMBSTONE_DAYS.
+    - "refused": Pinecone kept refusing it for a reason other than the
+      network (MAX_STORE_ATTEMPTS tries). No longer retried; the record is
+      kept for the researcher's repair, and the entity is told once
+      (`reported_at`).
     """
 
     __tablename__ = "pending_memory_stores"
@@ -42,3 +57,6 @@ class PendingMemoryStore(Base):
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     attempts: Mapped[int] = mapped_column(Integer, default=1)
     last_error: Mapped[str] = mapped_column(Text, default="")
+    state: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    state_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    reported_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
