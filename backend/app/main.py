@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -157,6 +158,44 @@ async def warn_auth_setup():
         logging.getLogger("app.main").warning(f"[AUTH] Could not check the auth setup: {e}")
 
 
+async def repair_memory_index_once(session_maker=async_session_maker) -> dict:
+    """One pass of the background repair (issue #437): every entity's
+    queued stores, and the cleanup of stale queue rows. Returns
+    retry_pending_stores' result (an empty one when nothing was queued)."""
+    async with session_maker() as db:
+        if await memory_service.count_pending_stores(db) == 0:
+            # Still sweep stale rows (a deleted message's refused record,
+            # an uncollected tombstone): it costs no network
+            await memory_service.drop_stale_pending(db, None)
+            return {"stored": [], "dropped": [], "failed": [], "refused": [],
+                    "error": "", "remaining": 0}
+        result = await memory_service.retry_pending_stores(db, limit=50)
+    if result["stored"] or result["failed"] or result["dropped"] or result["refused"]:
+        logging.getLogger("app.main").info(
+            f"[MEMORY] Index repair: {len(result['stored'])} stored, "
+            f"{len(result['refused'])} refused, {len(result['dropped'])} dropped, "
+            f"{result['remaining']} still queued"
+            + (f" (last error: {result['error']})" if result["error"] else "")
+        )
+    return result
+
+
+async def repair_memory_index_forever(interval_seconds: int) -> None:
+    """Store again, every interval, the messages that missed the memory
+    index (issue #437). Claude Code prompts retry their own entity's queue
+    as they arrive; this covers native conversations and quiet rooms."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await repair_memory_index_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.getLogger("app.main").warning(
+                f"[MEMORY] Index repair sweep failed: {e}"
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
@@ -165,9 +204,15 @@ async def lifespan(app: FastAPI):
     run_pinecone_connection_test()
     warn_retired_voice_settings()
     warn_unloadable_local_timezone()
+    repair_task = None
+    if memory_service.is_configured() and settings.memory_index_repair_interval_seconds > 0:
+        repair_task = asyncio.create_task(
+            repair_memory_index_forever(settings.memory_index_repair_interval_seconds)
+        )
     yield
     # Shutdown
-    pass
+    if repair_task is not None:
+        repair_task.cancel()
 
 
 def add_api_docs(app: FastAPI) -> None:

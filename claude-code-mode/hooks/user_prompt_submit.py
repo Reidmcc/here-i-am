@@ -236,8 +236,8 @@ def main() -> None:
     tail = [
         part
         for part in (
-            adopted, unrecognized, *unmeasured, mailbox,
-            *hook_util.rooms_output_lines(body), reminder,
+            adopted, *index_notices(body, body.get("human_message_id") or human_id or ""), unrecognized, *unmeasured,
+            mailbox, *hook_util.rooms_output_lines(body), reminder,
         )
         if part
     ]
@@ -469,8 +469,8 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
         detail = f" ({error})" if error else ""
         return (
             f"[HERE I AM] Memory retrieval FAILED for this prompt{detail}. "
-            "This turn's input was recorded, but no memories were searched; "
-            f"{MEMORY_QUERY_HINT}"
+            "This turn's input was recorded in the archive, but no memories "
+            f"were searched; {MEMORY_QUERY_HINT}"
         )
     return (
         "[HERE I AM] No memories surfaced for this prompt (retrieval status: "
@@ -547,6 +547,78 @@ def wakeup_sentinel_reminder() -> str:
         f"loop tick, or reminder)? Start it with {hook_util.WAKEUP_SENTINEL} "
         "so the fired prompt is not archived as the human's words."
     )
+
+
+def _short_ids(ids) -> str:
+    return ", ".join(str(mid)[:8] for mid in ids)
+
+
+def index_notices(body: dict, human_id: str = "") -> list:
+    """
+    The lines about the memory index (issue #437), loud when a store failed.
+
+    "Recorded" means in the archive; recall by meaning searches a separate
+    index, and a store into it can fail on its own. A row that missed it is
+    readable by memory_read and memory_find but never comes back unasked
+    until it is stored, so the entity is told, and told again when a later
+    prompt's retry stores it.
+    """
+    body = body or {}
+    failed = [str(mid) for mid in body.get("index_store_failed") or [] if mid]
+    repaired = [str(mid) for mid in body.get("index_repaired") or [] if mid]
+    try:
+        pending = int(body.get("index_pending") or 0)
+    except (TypeError, ValueError):
+        pending = 0
+    error = str(body.get("index_error") or "").strip()
+    lines = []
+    if failed:
+        what = (
+            "this prompt"
+            if failed == [human_id]
+            else "this prompt and the letters with it"
+            if human_id in failed
+            else "the letter(s) that arrived with this prompt"
+        )
+        lines.append(
+            f"[HERE I AM] MEMORY INDEX STORE FAILED for {what} ({_short_ids(failed)}). "
+            "It IS recorded in the archive word for word (memory_read and "
+            "memory_find see it), but recall by meaning will not bring it back "
+            "until it is stored. The store is queued and is retried on later "
+            "prompts, which will say when it lands."
+        )
+    if repaired:
+        plural = "message that had" if len(repaired) == 1 else "messages that had"
+        lines.append(
+            f"[HERE I AM] Memory index repaired: {len(repaired)} earlier {plural} "
+            f"missed it {'is' if len(repaired) == 1 else 'are'} stored now "
+            f"({_short_ids(repaired)})."
+        )
+    refused = [str(mid) for mid in body.get("index_refused") or [] if mid]
+    if refused:
+        refused_error = str(body.get("index_refused_error") or "").strip()
+        detail = f" ({refused_error})" if refused_error else ""
+        plural = "message" if len(refused) == 1 else "messages"
+        lines.append(
+            f"[HERE I AM] MEMORY INDEX GAVE UP on {len(refused)} earlier {plural} "
+            f"({_short_ids(refused)}): Pinecone kept refusing to store "
+            f"{'it' if len(refused) == 1 else 'them'}{detail}: an answer about the "
+            "record itself, not the network or Pinecone's own trouble. In the "
+            "archive word for word, but recall by meaning won't find them until "
+            "the researcher repairs them (rebuild-vectors with message_ids). "
+            "Said once; worth telling the researcher."
+        )
+    queued_elsewhere = pending - len(failed)
+    if queued_elsewhere > 0:
+        plural = "message is" if queued_elsewhere == 1 else "messages are"
+        detail = f" (last error: {error})" if error else ""
+        lines.append(
+            f"[HERE I AM] {queued_elsewhere} earlier {plural} still waiting to be "
+            f"stored in the memory index{detail}; later prompts retry."
+        )
+    elif error and not failed:
+        lines.append(f"[HERE I AM] Memory index check: {error}")
+    return lines
 
 
 def adoption_notice(body: dict) -> str:

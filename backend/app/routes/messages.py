@@ -192,6 +192,7 @@ async def update_message(
                 content=data.content,
                 created_at=message.created_at,
                 entity_id=entity_id,
+                db=db,
             )
 
             # Also delete the subsequent assistant message from Pinecone

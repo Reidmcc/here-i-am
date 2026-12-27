@@ -90,6 +90,9 @@ class VectorRebuildService:
         dry_run: bool = True,
         wipe_first: bool = False,
         include_imported: bool = True,
+        message_ids: Optional[List[str]] = None,
+        created_after: Optional[datetime] = None,
+        only_missing: bool = False,
     ) -> Dict[str, Any]:
         """
         Regenerate Pinecone indexes from the SQL messages table.
@@ -119,10 +122,20 @@ class VectorRebuildService:
                 is_imported=True (imports made "to history only" are
                 indistinguishable in the DB from imports made as memories,
                 so this is the only way to exclude them).
+            message_ids: Only these messages (full ids). For repairing
+                known gaps (issue #437); not combinable with wipe_first.
+            created_after: Only messages created at or after this naive-UTC
+                moment; not combinable with wipe_first.
+            only_missing: Ask Pinecone, by id, which planned records each
+                index already holds, and plan only the rest. Works on a dry
+                run too (it only reads), so a dry run with it is the gap
+                report: each entity's missing_ids lists the archive's
+                messages that recall by meaning cannot find.
         """
         result: Dict[str, Any] = {
             "dry_run": dry_run,
             "wipe_first": wipe_first,
+            "only_missing": only_missing,
             "entities": [],
             "skipped": {
                 "attachment_only": 0,
@@ -137,6 +150,17 @@ class VectorRebuildService:
 
         if not self.memory_service.is_configured():
             result["errors"].append("Pinecone not configured")
+            return result
+        if wipe_first and (
+            message_ids is not None or created_after is not None or only_missing
+        ):
+            # A wipe followed by a partial rebuild would empty the index of
+            # everything the filter left out (only_missing plans only what
+            # the index held none of before the wipe)
+            result["errors"].append(
+                "wipe_first cannot be combined with message_ids, created_after "
+                "or only_missing"
+            )
             return result
 
         entities = settings.get_entities()
@@ -190,20 +214,23 @@ class VectorRebuildService:
         # Build per-index upsert plans
         plans: Dict[str, List[Dict[str, Any]]] = {idx: [] for idx in target_indexes}
 
-        messages = (
-            await db.execute(
-                select(Message).where(
-                    Message.role.in_(
-                        (
-                            MessageRole.HUMAN,
-                            MessageRole.ASSISTANT,
-                            MessageRole.REFLECTION,
-                            MessageRole.CORRESPONDENT,
-                        )
-                    )
+        message_query = select(Message).where(
+            Message.role.in_(
+                (
+                    MessageRole.HUMAN,
+                    MessageRole.ASSISTANT,
+                    MessageRole.REFLECTION,
+                    MessageRole.CORRESPONDENT,
                 )
             )
-        ).scalars().all()
+        )
+        if message_ids is not None:
+            message_query = message_query.where(
+                Message.id.in_([str(mid) for mid in message_ids])
+            )
+        if created_after is not None:
+            message_query = message_query.where(Message.created_at >= created_after)
+        messages = (await db.execute(message_query)).scalars().all()
 
         # A reflection's revises / cites links ride on its record, as
         # store_memory writes them, so restore can recover them
@@ -299,7 +326,20 @@ class VectorRebuildService:
                 "records_upserted": 0,
                 "wiped": False,
                 "errors": [],
+                "missing_ids": [],
             }
+
+            if only_missing and records:
+                present = await self._ids_present(index_name, [r["_id"] for r in records])
+                if present is None:
+                    entity_result["errors"].append(
+                        "Could not ask the index which records it holds; nothing planned"
+                    )
+                    records = []
+                else:
+                    records = [r for r in records if r["_id"] not in present]
+                entity_result["records_planned"] = len(records)
+                entity_result["missing_ids"] = [r["_id"] for r in records]
 
             if not dry_run:
                 index = self.memory_service.get_index(index_name)
@@ -320,6 +360,7 @@ class VectorRebuildService:
                         )
                         entity_result["errors"].append(f"Wipe failed: {e}")
 
+                upserted_ids: List[str] = []
                 for i in range(0, len(records), UPSERT_BATCH_SIZE):
                     batch = records[i : i + UPSERT_BATCH_SIZE]
                     try:
@@ -327,6 +368,7 @@ class VectorRebuildService:
                             index.upsert_records, namespace="", records=batch
                         )
                         entity_result["records_upserted"] += len(batch)
+                        upserted_ids.extend(record["_id"] for record in batch)
                     except Exception as e:
                         logger.warning(
                             f"[REBUILD] Batch upsert failed for '{index_name}', "
@@ -338,10 +380,21 @@ class VectorRebuildService:
                                     index.upsert_records, namespace="", records=[record]
                                 )
                                 entity_result["records_upserted"] += 1
+                                upserted_ids.append(record["_id"])
                             except Exception as record_error:
                                 entity_result["errors"].append(
                                     f"Record {record['_id'][:8]}...: {record_error}"
                                 )
+
+                # What the rebuild stored is no longer waiting in the queue
+                # (issue #437), refused rows included: the researcher's
+                # repair is the one a refused row was waiting for
+                try:
+                    await self.memory_service.clear_queued_stores(
+                        db, index_name, upserted_ids
+                    )
+                except Exception as e:
+                    entity_result["errors"].append(f"Could not clear queued stores: {e}")
 
                 logger.info(
                     f"[REBUILD] Entity '{index_name}': upserted "
@@ -357,6 +410,24 @@ class VectorRebuildService:
             e["records_upserted"] for e in result["entities"]
         )
         return result
+
+    async def _ids_present(self, index_name: str, ids: List[str]) -> Optional[Set[str]]:
+        """Of ids, those index_name holds (fetched by id, FETCH_BATCH_SIZE
+        at a time), or None when the index can't be asked."""
+        index = self.memory_service.get_index(index_name)
+        if index is None:
+            return None
+        present: Set[str] = set()
+        for i in range(0, len(ids), FETCH_BATCH_SIZE):
+            batch = ids[i : i + FETCH_BATCH_SIZE]
+            try:
+                response = await run_pinecone(index.fetch, ids=batch, namespace="")
+            except Exception as e:
+                logger.warning(f"[REBUILD] Fetch by id failed for '{index_name}': {e}")
+                return None
+            vectors = getattr(response, "vectors", None) or {}
+            present.update(str(key) for key in vectors.keys())
+        return present
 
     @staticmethod
     def _plan_record(
