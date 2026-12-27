@@ -165,7 +165,9 @@ class TestTransportRetry:
         index.upsert_records(namespace="", records=[RECORD])
         with pytest.raises(Exception) as store_error:
             index.upsert_records(namespace="", records=[RECORD])
-        assert "Connection reset by peer" in str(store_error.value)
+        # "('Connection aborted.', ConnectionResetError(104, ...))" in the
+        # journal; by timing the socket error may be RemoteDisconnected
+        assert "Connection aborted." in str(store_error.value)
 
         index.upsert_records(namespace="", records=[RECORD])  # a fresh connection
         with pytest.raises(Exception) as search_error:
@@ -203,7 +205,9 @@ class TestErrorText:
         except Exception as e:
             text = describe_pinecone_error(e)
         assert text.startswith("connection to Pinecone dropped (")
-        assert "ConnectionResetError" in text
+        # Which one the client sees depends on timing (a reset that lands
+        # before the response read, or after it began); both are a drop
+        assert "ConnectionResetError" in text or "RemoteDisconnected" in text
         assert "index name" not in text
 
     def test_a_store_reset_is_named_too(self):
