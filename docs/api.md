@@ -24,7 +24,7 @@ Nothing over HTTP sets the password or mints a token: `python -m app.auth` does,
 - `GET /api/conversations/{id}` — get conversation
 - `GET /api/conversations/{id}/messages` — get messages (includes speaker labels)
 - `PATCH /api/conversations/{id}` — update title, tags, notes
-- `DELETE /api/conversations/{id}` — delete conversation
+- `DELETE /api/conversations/{id}` — permanently delete an archived conversation, its messages, and their vectors in every index holding a copy (each participant's, in a multi-entity room). Optional body `{"reason": "..."}` (≤500 chars), quoted in the `[MEMORY DELETION NOTICE]` every entity whose experience held it gets at its next session start (dates, size, source; never the title or content)
 - `GET /api/conversations/{id}/export` — export to JSON
 - `POST /api/conversations/import-seed` — import seed conversation
 - `GET /api/conversations/archived` — list archived conversations, each with `archive_changed_at` and `archive_note`
@@ -73,7 +73,7 @@ These endpoints and `/mcp` are what an entity token reaches. Such a token is bou
 - `POST /api/memories/query-links/cleanup` — one-time removal of stale memory-links recorded by `memory_query` before it stopped creating them (they bust prompt caching on session reload); body optional, a bare POST is a dry run — send `{"dry_run": false}` to delete
 - `POST /api/memories/rebuild-vectors` — regenerate Pinecone indexes from the SQL database (disaster recovery). Body: `entity_id` (null = all entities), `dry_run` (default true), `wipe_first` (default false; clears each targeted index before upserting), `include_imported` (default true), `message_ids` / `created_after` (limit the rebuild to those messages, or to messages created at or after that moment, offset-less = local time; neither combines with `wipe_first`), `only_missing` (default false; asks each index by id which planned records it holds and plans only the rest; on a dry run this is the gap report, each entity's `missing_ids`, issue #437). Reproduces live vectorization rules (multi-entity fan-out, attachment stripping, closing-turn exclusion). Notes have their own endpoint: `POST /api/notes/reindex`
 - `POST /api/memories/restore-from-vectors` — reconstruct SQL conversations/messages from Pinecone records (last-resort recovery; only vectorized content comes back — no titles, tool exchanges, attachments, or memory links). Body: `entity_id` (null = all entities, recommended for multi-entity detection), `dry_run` (default true). Non-destructive: existing rows are never modified
-- `DELETE /api/memories/{id}` — delete memory
+- `DELETE /api/memories/{id}` — delete memory, from SQL and every index holding a copy. Optional body `{"reason": "..."}`; reported in the entity's `[MEMORY DELETION NOTICE]` (when, whose, source; never the content)
 - `GET /api/memories/status/health` — health check
 
 ## Entities
@@ -87,8 +87,8 @@ These endpoints and `/mcp` are what an entity token reaches. Such a token is bou
 - `POST /api/notes/reindex` — rebuild the semantic notes index (backfill/recovery): re-vectorizes every note file on disk, then deletes the vectors of note files no longer on disk. Returns `{indexed, removed, errors}`
 
 ## Messages
-- `PUT /api/messages/{id}` — edit human message content
-- `DELETE /api/messages/{id}` — delete message (and paired response)
+- `PUT /api/messages/{id}` — edit human message content (native conversations only: a Claude Code conversation's rows are a record, and editing one is refused with 400). Stamps `edited_at`, which the archive readers show; no notice to the entity
+- `DELETE /api/messages/{id}` — delete message (and paired response). Optional body `{"reason": "..."}`; reported in the entity's `[MEMORY DELETION NOTICE]`
 
 ## Text-to-Speech (ElevenLabs)
 - `POST /api/tts/speak` — convert text to speech (`audio/mpeg`)

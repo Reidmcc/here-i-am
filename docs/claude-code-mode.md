@@ -909,11 +909,27 @@ are never read — the extraction takes `text` blocks only.
   500) and the rest are counted in one line, with how many carried a note.
   That keeps the notice small; it doesn't guarantee the whole identity
   block fits the hook-stdout budget, and when it doesn't the hook spills
-  it behind its usual pointer. Both notices come from
+  it behind its usual pointer. Then a `[MEMORY DELETION NOTICE]` lists
+  the researcher's permanent deletions since then (issue #433): a whole
+  conversation (`DELETE /api/conversations/{id}`), or a memory or a
+  message with its response (`DELETE /api/memories/{id}`,
+  `DELETE /api/messages/{id}`). A deleted row takes its archive stamp
+  with it, so each deleting route writes a tombstone (`MemoryDeletion`)
+  in the same commit, one per entity whose experience held the words,
+  and the line gives the span, how many messages and whose, the source,
+  when, and the optional note from the request's `reason` — never a
+  title or content. A conversation archived and deleted before the next
+  session gets one line, the deletion; a later whole-conversation
+  deletion absorbs earlier message deletions from it. Sweeps and the
+  fork merge write none, and an edit or a regenerate is not noticed
+  (an edited message is stamped `edited_at` instead, and the readers
+  show it). Deleting the conversation that set the anchor moves the
+  anchor back, so older changes are told again: the safe direction. All
+  three notices come from
   `build_researcher_change_notices`, which computes the anchor once and
   never raises: inline, never
   bulk, and a failed check is reported in place of its own notice without
-  hiding the other. **Nothing changed is said, not left silent** — one
+  hiding the others. **Nothing changed is said, not left silent** — one
   `Checked: … none` line per notice, like a retrieval that matched nothing,
   because a missing notice can't tell "nothing changed" from "never
   checked". Not re-sent on a plain resume. After a compaction the

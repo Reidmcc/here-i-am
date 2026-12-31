@@ -393,7 +393,7 @@ export async function loadConversation(id) {
 // (its span, size and source — never its title or content); this optional
 // note is quoted in that notice. Leaving it empty is a choice too.
 const ARCHIVE_NOTE_FIELD = `
-            <p>At its next session the entity will be told a conversation was withdrawn (its dates and size, not its title or content), unless you delete it before then: deletion leaves no notice.</p>
+            <p>At its next session the entity will be told a conversation was withdrawn (its dates and size, not its title or content). If you delete it before then, it is told of the deletion instead, with the note you leave then.</p>
             <div class="form-group">
                 <label for="archive-note">Note to the entity (optional)</label>
                 <textarea id="archive-note" rows="2" maxlength="500"
@@ -532,6 +532,8 @@ export function showDeleteModal(conversationId, conversationTitle) {
     if (elements.deleteConversationTitle) {
         elements.deleteConversationTitle.textContent = conversationTitle;
     }
+    const note = document.getElementById('delete-note');
+    if (note) note.value = '';
     showModal('deleteModal');
 }
 
@@ -542,8 +544,10 @@ export async function deleteConversation() {
     const conversationId = state.pendingDeleteId;
     if (!conversationId) return;
 
+    const reason = document.getElementById('delete-note')?.value.trim() || null;
+
     try {
-        await api.deleteConversation(conversationId);
+        await api.deleteConversation(conversationId, reason);
         await loadArchivedConversations();
         hideModal('deleteModal');
         state.pendingDeleteId = null;

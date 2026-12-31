@@ -663,7 +663,7 @@ class TestNativeDelivery:
         assert "[MEMORY ARCHIVE NOTICE] Could not check" in notice["content"]
         assert "db went away" in notice["content"]
 
-    async def test_one_anchor_for_both_and_its_failure_is_said_twice(
+    async def test_one_anchor_for_all_and_its_failure_is_said_by_each(
         self, db, entities_configured, monkeypatch
     ):
         anchor = AsyncMock(return_value=None)
@@ -678,9 +678,10 @@ class TestNativeDelivery:
         notices = await memory_service.build_researcher_change_notices(
             db, ENTITY, exclude_conversation_id=current.id
         )
-        assert len(notices) == 2
+        assert len(notices) == 3
         assert notices[0].startswith("[MEMORY STATUS NOTICE] Could not check")
         assert notices[1].startswith("[MEMORY ARCHIVE NOTICE] Could not check")
+        assert notices[2].startswith("[MEMORY DELETION NOTICE] Could not check")
         assert all("no boundary" in notice for notice in notices)
 
     async def test_a_broken_wrapper_still_speaks(self, db, entities_configured, monkeypatch):

@@ -65,6 +65,13 @@ class Message(Base):
     status_set_by: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     status_set_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+    # When the researcher last changed this message's words through
+    # PUT /api/messages/{id} (issue #433). NULL = the words are as first
+    # recorded. An edit leaves no notice (it is ordinary use, often seconds
+    # after sending), so this stamp is what keeps the archive readers from
+    # presenting changed words as the original.
+    edited_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
     # For multi-entity conversations: tracks which entity spoke this message
     # NULL for single-entity conversations or human messages in multi-entity
     # For AI responses in multi-entity, this is the entity that generated the response

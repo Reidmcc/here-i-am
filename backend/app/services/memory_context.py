@@ -87,6 +87,17 @@ def format_archive_nothing_changed(since: str = SINCE_LAST_SESSION) -> str:
     )
 
 
+def format_deletion_nothing_changed(since: str = SINCE_LAST_SESSION) -> str:
+    """The deletion check ran and found nothing (see
+    format_status_nothing_changed). Names what was checked — whole
+    conversations and single messages — so the line claims no more than
+    the records cover."""
+    return (
+        f"[MEMORY DELETION NOTICE] Checked: {since}, the researcher "
+        "permanently deleted none of your conversations or messages."
+    )
+
+
 def format_status_change_notice(
     changes: List[Dict[str, Any]],
     snippet_length: int = 80,
@@ -140,23 +151,38 @@ def format_researcher_change_check_failure(error: Exception) -> str:
     )
 
 
-def _archive_change_line(change: Dict[str, Any]) -> str:
-    """One conversation's line in the archive notice: span, size, origin,
-    what happened and when, and the researcher's note if one was left.
-    Dates and the time are the human's local ones."""
+def _conversation_span(change: Dict[str, Any]) -> str:
+    """"A conversation from <date> to <date>" (or "on <date>", or "An empty
+    conversation started <date>"), in the human's local dates — the opening
+    of an archive or deletion notice line."""
     first = change.get("first_message_at")
     last = change.get("last_message_at")
-    message_count = change.get("message_count") or 0
     if first is None:
         created = change.get("created_at")
         span = "An empty conversation"
         if created is not None:
             span += f" started {local_date(created)}"
-    elif last is None or local_date(first) == local_date(last):
-        span = f"A conversation on {local_date(first)}"
-    else:
-        span = f"A conversation from {local_date(first)} to {local_date(last)}"
-    size = f"{message_count} message{'' if message_count == 1 else 's'}"
+        return span
+    if last is None or local_date(first) == local_date(last):
+        return f"A conversation on {local_date(first)}"
+    return f"A conversation from {local_date(first)} to {local_date(last)}"
+
+
+def _message_count(count: int) -> str:
+    return f"{count} message{'' if count == 1 else 's'}"
+
+
+def _quoted_note(note: Optional[str]) -> str:
+    note = " ".join((note or "").split())
+    return f' Their note: "{note}"' if note else ""
+
+
+def _archive_change_line(change: Dict[str, Any]) -> str:
+    """One conversation's line in the archive notice: span, size, origin,
+    what happened and when, and the researcher's note if one was left.
+    Dates and the time are the human's local ones."""
+    span = _conversation_span(change)
+    size = _message_count(change.get("message_count") or 0)
     origin = format_memory_origin(change.get("source") or "native")
     outcome = (
         "was withdrawn from your memory"
@@ -166,10 +192,7 @@ def _archive_change_line(change: Dict[str, Any]) -> str:
     changed_at = change.get("archive_changed_at")
     when = f" on {local_stamp(changed_at)}" if changed_at else ""
     line = f"- {span} ({size}, {origin}) {outcome} by the researcher{when}."
-    note = " ".join((change.get("archive_note") or "").split())
-    if note:
-        line += f' Their note: "{note}"'
-    return line
+    return line + _quoted_note(change.get("archive_note"))
 
 
 # How much of the archive notice lists conversations one per line before the
@@ -233,6 +256,122 @@ def format_archive_change_notice(
         "A withdrawn conversation is absent from retrieval, memory_query and "
         "the archive readers; this notice is the only sign of it, and it says "
         "nothing of what was in it on purpose. A restored one is readable again."
+    )
+    return "\n".join(lines)
+
+
+# How each kind of speaker is named in a deletion notice's message line,
+# keyed as MemoryDeletion.role_counts is: (one, many)
+_DELETED_ROLE_PHRASES = (
+    ("human", "of the human's", "of the human's"),
+    ("yours", "of yours", "of yours"),
+    ("reflection", "reflection you saved", "reflections you saved"),
+    ("other_entity", "of another entity's", "of other entities'"),
+    ("correspondent", "letter from an outside correspondent",
+     "letters from outside correspondents"),
+)
+
+
+def _deleted_roles_phrase(role_counts: Dict[str, int]) -> str:
+    parts = [
+        f"{n} {one if n == 1 else many}"
+        for key, one, many in _DELETED_ROLE_PHRASES
+        if (n := int((role_counts or {}).get(key) or 0))
+    ]
+    if len(parts) > 1:
+        return ", ".join(parts[:-1]) + " and " + parts[-1]
+    return parts[0] if parts else ""
+
+
+def _deletion_line(deletion: Dict[str, Any]) -> str:
+    """One deletion's line: what (a whole conversation, or messages and
+    whose), its span and size, its origin, when, and the researcher's note.
+    Local dates and time; never a title or content."""
+    origin = format_memory_origin(deletion.get("source") or "native")
+    deleted_at = deletion.get("deleted_at")
+    when = f" on {local_stamp(deleted_at)}" if deleted_at else ""
+    count = deletion.get("message_count") or 0
+    if deletion.get("kind") == "conversation":
+        line = (
+            f"- {_conversation_span(deletion)} ({_message_count(count)}, {origin}) "
+            f"was permanently deleted by the researcher{when}."
+        )
+    else:
+        first = deletion.get("first_message_at")
+        last = deletion.get("last_message_at")
+        if first is None:
+            span = ""
+        elif last is None or local_date(first) == local_date(last):
+            span = f" from {local_date(first)}"
+        else:
+            span = f" from {local_date(first)} to {local_date(last)}"
+        whose = _deleted_roles_phrase(deletion.get("role_counts") or {})
+        detail = f"{whose}, {origin}" if whose else origin
+        verb = "was" if count == 1 else "were"
+        line = (
+            f"- {_message_count(count)}{span} ({detail}) {verb} permanently "
+            f"deleted by the researcher{when}."
+        )
+    return line + _quoted_note(deletion.get("note"))
+
+
+def _deletion_count_phrase(deletions: List[Dict[str, Any]]) -> str:
+    conversations = sum(1 for d in deletions if d.get("kind") == "conversation")
+    messages = sum(
+        d.get("message_count") or 0 for d in deletions if d.get("kind") != "conversation"
+    )
+    parts = []
+    if conversations:
+        parts.append(
+            f"{conversations} whole conversation{'' if conversations == 1 else 's'}"
+        )
+    if messages or not conversations:
+        parts.append(_message_count(messages))
+    return " and ".join(parts)
+
+
+def format_deletion_notice(
+    deletions: List[Dict[str, Any]],
+    max_lines: int = 10,
+    max_chars: int = ARCHIVE_NOTICE_LIST_CHARS,
+    since: str = SINCE_LAST_SESSION,
+) -> str:
+    """
+    The session-start notice of the researcher's permanent deletions since
+    the entity's last session (issue #433), the archive notice's sibling:
+    one line per deletion — a whole conversation, or messages deleted
+    together — giving the span, the size, whose words, the experience it
+    was formed in, when, and the researcher's note. Never a title and never
+    any content: like a withdrawal, a deletion is invisible from inside,
+    and the notice says that there is a gap, not what was in it. Bounded
+    like the archive notice (ARCHIVE_NOTICE_LIST_CHARS), the rest counted.
+    """
+    lines = [
+        f"[MEMORY DELETION NOTICE] {_sentence_start(since)} the researcher "
+        f"permanently deleted {_deletion_count_phrase(deletions)} from your archive:"
+    ]
+    listed_chars = 0
+    for deletion in deletions[:max_lines]:
+        line = _deletion_line(deletion)
+        if len(lines) > 1 and listed_chars + len(line) > max_chars:
+            break
+        lines.append(line)
+        listed_chars += len(line)
+    rest = deletions[len(lines) - 1:]
+    if rest:
+        noted = sum(1 for d in rest if (d.get("note") or "").strip())
+        line = (
+            f"- And {len(rest)} more deletion{'' if len(rest) == 1 else 's'}: "
+            f"{_deletion_count_phrase(rest)}, "
+            f"{sum(d.get('message_count') or 0 for d in rest)} messages in all"
+        )
+        if noted:
+            line += f"; {noted} of them with a note from the researcher, not shown here"
+        lines.append(line + ".")
+    lines.append(
+        "Deleted words are gone from the archive and from every memory "
+        "surface, and can't be restored; this notice is the only sign of "
+        "them, and it says nothing of what was in them on purpose."
     )
     return "\n".join(lines)
 

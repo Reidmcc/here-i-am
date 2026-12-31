@@ -23,6 +23,7 @@ from app.models import (
     Message,
     MessageRole,
 )
+from app.services.deletion_records import DeletionNote
 from app.services.memory_service import check_link_target, load_memory_link_ids
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,8 @@ class MessageResponse(BaseModel):
     # The model that produced the message (issue #321); None = not recorded.
     # Researcher-facing only — the frontend does not render it inline.
     model: Optional[str] = None
+    # When the researcher last edited the words (issue #433); None = as recorded
+    edited_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -610,6 +613,7 @@ async def get_conversation_messages(
             correspondent=msg.correspondent,
             correspondent_channel=msg.correspondent_channel,
             model=msg.model,
+            edited_at=msg.edited_at,
         )
         for msg in messages
     ]
@@ -753,6 +757,7 @@ async def unarchive_conversation(
 @router.delete("/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
+    change: Optional[DeletionNote] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -761,9 +766,18 @@ async def delete_conversation(
     This action cannot be undone. The conversation must be archived first
     to prevent accidental deletion of active conversations.
 
-    Also deletes associated memories from the vector database.
+    Also deletes associated memories from the vector database — from every
+    index that holds a copy (each participant's, in a multi-entity room).
+    A tombstone is written in the same commit, one per entity whose
+    experience held it (deletion_records), and each is told at its next
+    session: the span, size and source, and the optional note, never the
+    title or content.
     """
     from app.services import memory_service
+    from app.services.deletion_records import (
+        experience_entity_ids,
+        record_conversation_deletion,
+    )
 
     result = await db.execute(
         select(Conversation).where(Conversation.id == conversation_id)
@@ -779,7 +793,11 @@ async def delete_conversation(
             detail="Conversation must be archived before deletion. Archive it first."
         )
 
-    entity_id = conversation.entity_id
+    # Every index the messages were vectorized into: conversation.entity_id
+    # is the "multi-entity" sentinel for a shared room, whose copies live in
+    # each participant's index (issue #433 — they used to be left behind,
+    # where restore-from-vectors could bring the conversation back)
+    entity_ids = await experience_entity_ids(db, conversation)
 
     # Get all message IDs for this conversation (to delete from vector store)
     msg_result = await db.execute(
@@ -791,9 +809,15 @@ async def delete_conversation(
     deleted_memories = 0
     if memory_service.is_configured() and message_ids:
         for msg_id in message_ids:
-            success = await memory_service.delete_memory(msg_id, entity_id)
-            if success:
-                deleted_memories += 1
+            for entity_id in entity_ids:
+                if await memory_service.delete_memory(msg_id, entity_id):
+                    deleted_memories += 1
+
+    # The tombstone, before the rows it describes are gone and in the same
+    # commit as their deletion
+    await record_conversation_deletion(
+        db, conversation, note=change.reason if change else None
+    )
 
     # memory_save links touching these messages, either end: a bulk
     # delete bypasses the ORM cascade on Message, and SQLite doesn't
@@ -890,6 +914,9 @@ async def export_conversation(
             # Substrate provenance (None when never recorded); the seed
             # import reads it back so a round trip keeps the column
             "model": msg.model,
+            # When the researcher edited the words (None = as recorded); the
+            # seed import reads it back, so a round trip keeps the stamp
+            "edited_at": msg.edited_at.isoformat() if msg.edited_at else None,
         }
         if msg.correspondent:
             # A letter with an outside correspondent: the import reads these
@@ -1047,6 +1074,12 @@ async def import_seed_conversation(
         exported_model = msg_data.get("model")
         if role in (MessageRole.ASSISTANT, MessageRole.REFLECTION) and isinstance(exported_model, str) and exported_model.strip():
             message_kwargs["model"] = exported_model.strip()[:100]
+        exported_edit = msg_data.get("edited_at")
+        if isinstance(exported_edit, str) and exported_edit.strip():
+            try:
+                message_kwargs["edited_at"] = datetime.fromisoformat(exported_edit.strip())
+            except ValueError:
+                pass
         correspondence = _imported_correspondence(msg_data, role)
         message_kwargs.update(correspondence)
         if role == MessageRole.REFLECTION:

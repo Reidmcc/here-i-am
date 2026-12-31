@@ -1827,6 +1827,10 @@ def _format_archive_item(
         # before it is when it entered this archive
         parts.insert(2, f"written {_format_stamp(item['correspondent_sent_at'], tzinfo)}")
     flags = []
+    if item.get("edited_at"):
+        # The researcher changed these words after they were recorded
+        # (issue #433): the content below is the edited text, not the original
+        flags.append(f"edited by the researcher {_format_stamp(item['edited_at'], tzinfo)}")
     status = item.get("memory_status")
     if status == "released":
         flags.append(_describe_release(item, now))

@@ -635,7 +635,12 @@
             <div class="modal-body">
                 <p><strong id="delete-conversation-title"></strong></p>
                 <p>This will permanently delete this conversation and all its messages.</p>
-                <p>The entity is not told about a deletion. If it hasn't had a session since you archived this conversation, it will never get that archive notice, or any note you left.</p>
+                <p>At its next session the entity will be told a conversation was permanently deleted (its dates and size, not its title or content). Every participant of a multi-entity conversation is told.</p>
+                <div class="form-group">
+                    <label for="delete-note">Note to the entity (optional)</label>
+                    <textarea id="delete-note" rows="2" maxlength="500"
+                        placeholder="Leave empty to give only the facts"></textarea>
+                </div>
                 <p><strong>This action cannot be undone.</strong></p>
             </div>
             <div class="modal-footer">

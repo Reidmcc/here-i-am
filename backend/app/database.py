@@ -247,6 +247,13 @@ async def run_migrations(conn):
         # meaning "before this was recorded" — never inferred from dates.
         print("  ✓ Added model column (forward-only, no backfill)")
 
+    if 'edited_at' not in columns:
+        print("Migrating: Adding 'edited_at' column to messages table...")
+        await conn.execute(text(
+            "ALTER TABLE messages ADD COLUMN edited_at DATETIME"
+        ))
+        print("  ✓ Added edited_at column (when the researcher changed a message's words)")
+
     # Check if entity_id column exists in conversation_memory_links table
     result = await conn.execute(text(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_memory_links'"

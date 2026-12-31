@@ -11,8 +11,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.models import Conversation, ConversationEntity, ConversationType, Message, MessageRole
+from app.models import (
+    Conversation,
+    ConversationEntity,
+    ConversationSource,
+    ConversationType,
+    Message,
+    MessageRole,
+)
 from app.services import llm_service, memory_service, session_manager
+from app.services.deletion_records import DeletionNote, record_messages_deletion
 from app.services.message_history import (
     delete_tool_exchange_messages,
     find_preceding_conversational_message,
@@ -35,6 +43,7 @@ class MessageResponse(BaseModel):
     created_at: str
     token_count: Optional[int] = None
     times_retrieved: int = 0
+    edited_at: Optional[str] = None
 
 
 async def get_entity_ids_for_conversation(
@@ -110,7 +119,13 @@ async def update_message(
     3. Delete any subsequent assistant message (to be regenerated)
     4. Invalidate the session cache so context is rebuilt
 
-    Only human messages can be edited.
+    Only human messages can be edited, and only in native conversations: a
+    Claude Code conversation is a record of a transcript Claude Code owns,
+    so its rows are not rewritten (issue #433). An edit leaves no notice to
+    the entity — it is ordinary use, often seconds after sending — but the
+    message is stamped edited_at, which the archive readers show, so the
+    changed words are never presented as the original. The response it
+    discards goes without a record too, as regenerate's does.
     """
     # Get the message
     result = await db.execute(
@@ -136,6 +151,15 @@ async def update_message(
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    if conversation.source == ConversationSource.CLAUDE_CODE.value:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Messages in a Claude Code conversation are a record and can't "
+                "be edited"
+            ),
+        )
+
     # Find the subsequent assistant message (if any)
     result = await db.execute(
         select(Message)
@@ -154,6 +178,7 @@ async def update_message(
     # Update the message content
     message.content = data.content
     message.token_count = llm_service.count_tokens(data.content)
+    message.edited_at = datetime.utcnow()
 
     # Delete the subsequent assistant message if it exists, together with the
     # tool exchange rows of that response - the edited message is about to be
@@ -214,6 +239,7 @@ async def update_message(
             created_at=message.created_at.isoformat(),
             token_count=message.token_count,
             times_retrieved=message.times_retrieved,
+            edited_at=message.edited_at.isoformat() if message.edited_at else None,
         ),
         "deleted_assistant_message_id": deleted_assistant_id,
     }
@@ -222,6 +248,7 @@ async def update_message(
 @router.delete("/{message_id}")
 async def delete_message(
     message_id: str,
+    change: Optional[DeletionNote] = None,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -229,6 +256,9 @@ async def delete_message(
 
     If deleting a human message, also deletes the subsequent assistant message.
     If deleting an assistant message, only deletes that message.
+
+    Leaves one tombstone for what was deleted together, so the entity is
+    told at its next session (issue #433) — never the content.
     """
     # Get the message
     result = await db.execute(
@@ -246,6 +276,7 @@ async def delete_message(
     conversation = result.scalar_one_or_none()
 
     deleted_ids = [message_id]
+    deleted_rows = [message]
 
     # If deleting a human message, also delete the subsequent assistant message
     if message.role == MessageRole.HUMAN:
@@ -264,6 +295,7 @@ async def delete_message(
         subsequent_msg = result.scalar_one_or_none()
         if subsequent_msg:
             deleted_ids.append(subsequent_msg.id)
+            deleted_rows.append(subsequent_msg)
             await db.delete(subsequent_msg)
 
         # The turn's tool exchanges go with it. They are never vectorized,
@@ -287,6 +319,10 @@ async def delete_message(
             before=message.created_at,
         )
 
+    if conversation:
+        await record_messages_deletion(
+            db, conversation, deleted_rows, note=change.reason if change else None
+        )
     await db.delete(message)
 
     # Update conversation timestamp
