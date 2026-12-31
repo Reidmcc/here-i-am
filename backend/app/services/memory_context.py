@@ -370,8 +370,8 @@ def format_deletion_notice(
         lines.append(line + ".")
     lines.append(
         "Deleted words are gone from the archive and from every memory "
-        "surface, and can't be restored; this notice is the only sign of "
-        "them, and it says nothing of what was in them on purpose."
+        "surface. This notice says there is a gap, and nothing of what was "
+        "in it, on purpose."
     )
     return "\n".join(lines)
 

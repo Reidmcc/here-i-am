@@ -595,3 +595,59 @@ class TestModelAttributionRoundTrip:
         }
         assert rows[tagged_id].model == "claude-fable-5-1"
         assert rows[untagged_id].model is None
+
+
+class TestEditStampRoundTrip:
+    """
+    Message.edited_at (issue #433) is mirrored like model, so disaster
+    recovery doesn't bring changed words back presented as the original.
+    """
+
+    def test_store_memory_record_carries_it_only_when_set(self):
+        from app.services.memory_service import MemoryService
+
+        edited = MemoryService._memory_record(
+            "m1", "c1", "human", "said better", datetime(2026, 8, 3, 15),
+            edited_at=datetime(2026, 8, 3, 15, 2),
+        )
+        assert edited["edited_at"] == "2026-08-03T15:02:00"
+        plain = MemoryService._memory_record("m2", "c1", "human", "as said", datetime(2026, 8, 3))
+        assert "edited_at" not in plain
+
+    @pytest.mark.asyncio
+    async def test_rebuild_mirrors_it_and_restore_reads_it_back(self, db_session, test_settings):
+        conv = Conversation(id=str(uuid.uuid4()), title="Edited", entity_id="test-memories")
+        db_session.add(conv)
+        edited = Message(
+            id=str(uuid.uuid4()), conversation_id=conv.id, role=MessageRole.HUMAN,
+            content="said better", edited_at=datetime(2026, 8, 3, 15, 2),
+        )
+        plain = Message(
+            id=str(uuid.uuid4()), conversation_id=conv.id, role=MessageRole.HUMAN,
+            content="as said",
+        )
+        db_session.add_all([edited, plain])
+        await db_session.commit()
+
+        index = FakeIndex()
+        service = make_service({"test-memories": index})
+        with patch("app.services.vector_rebuild_service.settings", test_settings):
+            await service.rebuild_vectors_from_database(db_session, dry_run=False)
+        by_id = {r["_id"]: r for r in index.upserted}
+        assert by_id[edited.id]["edited_at"] == "2026-08-03T15:02:00"
+        assert "edited_at" not in by_id[plain.id]
+
+        conv_id = str(uuid.uuid4())
+        record = pinecone_record(str(uuid.uuid4()), conv_id, "human", "said better")
+        record["edited_at"] = "2026-08-03T15:02:00"
+        other = pinecone_record(str(uuid.uuid4()), conv_id, "human", "as said")
+        service = make_service({"test-memories": FakeIndex(records=[record, other])})
+        with patch("app.services.vector_rebuild_service.settings", test_settings):
+            await service.restore_database_from_vectors(db_session, dry_run=False)
+        rows = {
+            m.id: m for m in (await db_session.execute(
+                select(Message).where(Message.conversation_id == conv_id)
+            )).scalars().all()
+        }
+        assert rows[record["_id"]].edited_at == datetime(2026, 8, 3, 15, 2)
+        assert rows[other["_id"]].edited_at is None

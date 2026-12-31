@@ -775,6 +775,7 @@ async def delete_conversation(
     """
     from app.services import memory_service
     from app.services.deletion_records import (
+        delete_vectors,
         experience_entity_ids,
         record_conversation_deletion,
     )
@@ -805,13 +806,13 @@ async def delete_conversation(
     )
     message_ids = [row[0] for row in msg_result.fetchall()]
 
-    # Delete from vector database first
+    # Delete from vector database first. memories_deleted counts messages
+    # gone from every index that held a copy; a copy left behind is logged
     deleted_memories = 0
     if memory_service.is_configured() and message_ids:
-        for msg_id in message_ids:
-            for entity_id in entity_ids:
-                if await memory_service.delete_memory(msg_id, entity_id):
-                    deleted_memories += 1
+        deleted_memories = await delete_vectors(
+            memory_service, message_ids, entity_ids, f"Deleting conversation {conversation_id}"
+        )
 
     # The tombstone, before the rows it describes are gone and in the same
     # commit as their deletion

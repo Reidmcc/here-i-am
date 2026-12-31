@@ -14,6 +14,7 @@ from app.models import Conversation, Message, MessageRole
 from app.services import memory_service, vector_rebuild_service
 from app.services.deletion_records import (
     DeletionNote,
+    delete_vectors,
     experience_entity_ids,
     record_messages_deletion,
 )
@@ -870,8 +871,7 @@ async def delete_memory(
     # room's human rows are in every participant's)
     entity_ids = await experience_entity_ids(db, conversation)
     if memory_service.is_configured():
-        for entity_id in entity_ids:
-            await memory_service.delete_memory(memory_id, entity_id=entity_id)
+        await delete_vectors(memory_service, [memory_id], entity_ids, f"Deleting memory {memory_id}")
 
     # Delete from SQL, with its tombstone in the same commit
     await record_messages_deletion(

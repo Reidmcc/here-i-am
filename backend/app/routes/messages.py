@@ -2,7 +2,7 @@
 Routes for individual message operations (edit, delete).
 """
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -13,14 +13,17 @@ from app.config import settings
 from app.database import get_db
 from app.models import (
     Conversation,
-    ConversationEntity,
     ConversationSource,
-    ConversationType,
     Message,
     MessageRole,
 )
 from app.services import llm_service, memory_service, session_manager
-from app.services.deletion_records import DeletionNote, record_messages_deletion
+from app.services.deletion_records import (
+    DeletionNote,
+    delete_vectors,
+    experience_entity_ids,
+    record_messages_deletion,
+)
 from app.services.message_history import (
     delete_tool_exchange_messages,
     find_preceding_conversational_message,
@@ -44,28 +47,6 @@ class MessageResponse(BaseModel):
     token_count: Optional[int] = None
     times_retrieved: int = 0
     edited_at: Optional[str] = None
-
-
-async def get_entity_ids_for_conversation(
-    conversation: Conversation,
-    db: AsyncSession
-) -> List[str]:
-    """
-    Get the entity IDs to use for memory operations.
-
-    For single-entity conversations: returns [conversation.entity_id]
-    For multi-entity conversations: returns all participating entity IDs
-    """
-    if conversation.conversation_type == ConversationType.MULTI_ENTITY:
-        result = await db.execute(
-            select(ConversationEntity.entity_id)
-            .where(ConversationEntity.conversation_id == str(conversation.id))
-            .order_by(ConversationEntity.display_order)
-        )
-        entity_ids = [row[0] for row in result.fetchall()]
-        return entity_ids if entity_ids else []
-    else:
-        return [conversation.entity_id] if conversation.entity_id else []
 
 
 def get_entity_label(entity_id: str) -> Optional[str]:
@@ -205,7 +186,7 @@ async def update_message(
     # Update Pinecone embedding for the edited message
     if memory_service.is_configured():
         # Get entity IDs for memory operations (handles multi-entity)
-        entity_ids = await get_entity_ids_for_conversation(conversation, db)
+        entity_ids = await experience_entity_ids(db, conversation)
 
         for entity_id in entity_ids:
             # Delete old embedding and store new one
@@ -217,6 +198,7 @@ async def update_message(
                 content=data.content,
                 created_at=message.created_at,
                 entity_id=entity_id,
+                edited_at=message.edited_at,
                 db=db,
             )
 
@@ -333,12 +315,12 @@ async def delete_message(
 
     # Delete from Pinecone
     if memory_service.is_configured() and conversation:
-        # Get entity IDs for memory operations (handles multi-entity)
-        entity_ids = await get_entity_ids_for_conversation(conversation, db)
-
-        for entity_id in entity_ids:
-            for del_id in deleted_ids:
-                await memory_service.delete_memory(del_id, entity_id=entity_id)
+        # Every index holding a copy: each participant's in a multi-entity
+        # room, the default entity's for a legacy conversation (issue #433)
+        await delete_vectors(
+            memory_service, deleted_ids, await experience_entity_ids(db, conversation),
+            f"Deleting message {message_id}",
+        )
 
     # Invalidate the session cache
     session_manager.close_session(message.conversation_id)

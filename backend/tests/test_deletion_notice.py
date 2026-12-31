@@ -263,11 +263,52 @@ class TestRoutesRecord:
         assert by_entity[OTHER_ENTITY].role_counts == {"human": 1, "other_entity": 1}
         # The vector copies live in each participant's index, not in one
         # called "multi-entity" (the bug the issue found alongside)
-        deleted = {(call.args[0], call.args[1]) for call in vector_deletes.await_args_list}
+        deleted = {
+            (call.args[0], call.kwargs.get("entity_id")) for call in vector_deletes.await_args_list
+        }
         assert deleted == {
             (human.id, ENTITY), (human.id, OTHER_ENTITY),
             (mine.id, ENTITY), (mine.id, OTHER_ENTITY),
         }
+
+    async def test_a_legacy_conversation_message_delete_removes_its_vectors(
+        self, async_client, db, vector_deletes
+    ):
+        """A conversation with no entity_id belongs to the default entity,
+        whose index holds its vectors: the message route used an older
+        helper that answered "no index" and left them there."""
+        legacy = await make_conversation(db, entity_id=None)
+        human = await make_message(db, legacy, role=MessageRole.HUMAN, created_at=ago(hours=2))
+        reply = await make_message(db, legacy, created_at=ago(hours=2, minutes=-1))
+        response = await async_client.delete(f"/api/messages/{human.id}")
+        assert response.status_code == 200
+        deleted = {(call.args[0], call.kwargs.get("entity_id")) for call in vector_deletes.await_args_list}
+        assert deleted == {(human.id, ENTITY), (reply.id, ENTITY)}
+        [record] = await records(db)
+        assert record.entity_id == ENTITY
+
+    async def test_memories_deleted_counts_messages_not_copies(self, async_client, db):
+        room = await make_conversation(
+            db, entity_id="multi-entity", participants=[ENTITY, OTHER_ENTITY]
+        )
+        await make_message(db, room, role=MessageRole.HUMAN, created_at=ago(days=2))
+        await make_message(db, room, created_at=ago(days=2, minutes=-1), speaker_entity_id=ENTITY)
+        response = await archive_and_delete(async_client, db, room.id)
+        assert response.json()["messages_deleted"] == 2
+        assert response.json()["memories_deleted"] == 2
+
+    async def test_a_copy_left_in_the_index_is_logged(
+        self, async_client, db, vector_deletes, caplog
+    ):
+        vector_deletes.return_value = False
+        conversation = await seed_deletable(db)
+        with caplog.at_level("WARNING"):
+            response = await archive_and_delete(async_client, db, conversation.id)
+        assert response.json()["memories_deleted"] == 0
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert any(
+            "4 vector copies not removed from the index" in w and ENTITY in w for w in warnings
+        )
 
     async def test_single_memory_delete_leaves_a_record(self, async_client, db):
         conversation = await seed_deletable(db)
@@ -343,6 +384,9 @@ class TestNoRecordForSweepsAndMerges:
         row = await db.get(Message, human.id)
         assert row.content == "said better"
         assert row.edited_at is not None
+        # Mirrored into the index, so a restore keeps the stamp
+        [store] = memory_service.store_memory.await_args_list
+        assert store.kwargs["edited_at"] == row.edited_at
 
 
 class TestClaudeCodeRecordsAreNotEdited:
@@ -390,7 +434,14 @@ class TestNotice:
             "(3 messages, via Claude Code) was permanently deleted by the researcher on "
         )
         assert lines[1].endswith('Their note: "at their request"')
-        assert "can't be restored" in lines[-1]
+        # It claims only what the archive did: a copy may survive outside it
+        # (a vector the delete couldn't remove, an export, a quoting reflection)
+        assert lines[-1] == (
+            "Deleted words are gone from the archive and from every memory "
+            "surface. This notice says there is a gap, and nothing of what was "
+            "in it, on purpose."
+        )
+        assert "restored" not in notice and "only sign" not in notice
         assert SECRET_TITLE not in notice and SECRET_CONTENT not in notice
 
     async def test_archive_then_delete_natively_is_one_line_too(self, async_client, db):
@@ -465,11 +516,35 @@ class TestNotice:
         reflection = await make_message(
             db, conversation, role=MessageRole.REFLECTION, created_at=ago(days=4)
         )
-        await async_client.delete(f"/api/memories/{reflection.id}")
-        await archive_and_delete(async_client, db, conversation.id)
+        # The earliest message goes first, so the span must widen back to it
+        earliest = await make_message(
+            db, conversation, role=MessageRole.HUMAN, created_at=ago(days=7)
+        )
+        await async_client.request(
+            "DELETE", f"/api/memories/{reflection.id}", json={"reason": "a duplicate"}
+        )
+        await async_client.delete(f"/api/memories/{earliest.id}")
+        await archive_and_delete(async_client, db, conversation.id, reason="all of it")
         notice = deletion_notice_of(await session_start_context(async_client))
         assert "permanently deleted 1 whole conversation from your archive:" in notice
-        assert len([line for line in notice.split("\n") if line.startswith("- ")]) == 1
+        [line] = [line for line in notice.split("\n") if line.startswith("- ")]
+        # 3 still there at the end, plus the 2 deleted before it
+        assert line.startswith(
+            f"- A conversation from {local_date(ago(days=7))} to {local_date(ago(days=3))} "
+            "(5 messages, via Claude Code) was permanently deleted"
+        )
+        assert line.endswith('Their note: "a duplicate / all of it"')
+
+    async def test_absorbing_folds_whose_words_too(self, async_client, db):
+        conversation = await seed_deletable(db)
+        reflection = await make_message(
+            db, conversation, role=MessageRole.REFLECTION, created_at=ago(days=4)
+        )
+        await async_client.delete(f"/api/memories/{reflection.id}")
+        await archive_and_delete(async_client, db, conversation.id)
+        [deletion] = await memory_service.get_researcher_deletions(db, ENTITY)
+        assert deletion["message_count"] == 4
+        assert deletion["role_counts"] == {"human": 1, "yours": 2, "reflection": 1}
 
     async def test_deleting_the_anchor_moves_the_window_back(self, async_client, db):
         """The anchor is computed from conversations that still exist. Deleting

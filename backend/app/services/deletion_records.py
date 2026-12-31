@@ -8,9 +8,10 @@ leave without its record. What is written is described on
 app.models.memory_deletion.MemoryDeletion; what the entity is told is
 memory_service.build_deletion_notice.
 """
+import logging
 from collections import Counter
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -27,6 +28,8 @@ from app.models import (
     MessageRole,
 )
 from app.services.memory_service import MEMORY_ROLES
+
+logger = logging.getLogger(__name__)
 
 # The same bound as an archive note (routes/conversations.ARCHIVE_NOTE_MAX_LENGTH)
 DELETION_NOTE_MAX_LENGTH = 500
@@ -61,6 +64,43 @@ async def experience_entity_ids(db: AsyncSession, conversation: Conversation) ->
         return [conversation.entity_id]
     default_entity = settings.get_default_entity()
     return [default_entity.index_name] if default_entity else []
+
+
+async def delete_vectors(
+    service, message_ids: Sequence[str], entity_ids: Sequence[str], act: str
+) -> int:
+    """
+    Remove each message's vector from every index holding a copy, for a
+    researcher's delete. Returns how many messages are gone from all of
+    them (messages, not copies: a multi-entity room has one per
+    participant).
+
+    A copy that wasn't removed is logged at warning level with its id and
+    index, so it can be found and removed by hand: restore-from-vectors
+    rebuilds conversations from exactly these records. The delete itself
+    goes on, and the entity's notice promises only what the archive did
+    (the words are gone from the archive and every memory surface), never
+    that no copy survives anywhere.
+
+    `service` is the memory service the route already asked
+    is_configured(), so the check and the deletes go to one object.
+    """
+    removed = 0
+    leftover = []
+    for message_id in message_ids:
+        whole = True
+        for entity_id in entity_ids:
+            if not await service.delete_memory(message_id, entity_id=entity_id):
+                whole = False
+                leftover.append(f"{message_id} in {entity_id}")
+        removed += whole
+    if leftover:
+        logger.warning(
+            f"[MEMORY] {act}: {len(leftover)} vector cop"
+            f"{'y' if len(leftover) == 1 else 'ies'} not removed from the index; "
+            f"remove by hand or they can be restored: {', '.join(leftover)}"
+        )
+    return removed
 
 
 def _role_bucket(message: Message, entity_id: str) -> str:
