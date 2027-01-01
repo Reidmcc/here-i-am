@@ -97,7 +97,7 @@ FETCH_K_PER_QUERY = 10
 # from inside a session, "retrieval ran and nothing matched" and "no
 # retrieval ran" are indistinguishable unless the hook line says which.
 RETRIEVAL_RAN = "ran"                    # searched; see count / already_in_context
-RETRIEVAL_SKIPPED = "skipped"            # nothing to query (wakeup tick, bare slash command)
+RETRIEVAL_SKIPPED = "skipped"            # nothing to query (bare slash command; a wakeup tick with no message of the entity's to search from)
 RETRIEVAL_UNCONFIGURED = "unconfigured"  # memory is not configured for this entity
 RETRIEVAL_FAILED = "failed"              # the search raised; see error
 
@@ -138,6 +138,18 @@ class RetrievalResult:
     in_context_passed_over: int = 0
     backfill: bool = False
     error: str = ""
+    # What the search was built from (issue #442): QUERY_TURN (the turn's
+    # new content and the entity's last message), QUERY_LAST_MESSAGE (a
+    # wakeup tick: the entity's last message alone), or QUERY_NONE (no
+    # search ran)
+    query: str = ""
+
+
+# What a retrieval searched from, reported to the hook (issue #442), so a
+# wakeup tick's memories are never read as an answer to the human
+QUERY_TURN = "turn"
+QUERY_LAST_MESSAGE = "last_message"
+QUERY_NONE = "none"
 
 
 def safe_token_count(text: str) -> Optional[int]:
@@ -2063,6 +2075,14 @@ RETRIEVAL_BLOCK_HEADER = (
     "[HERE I AM MEMORY RETRIEVAL] Memories from your past conversations "
     "that surfaced as relevant to this prompt:"
 )
+# A wakeup tick's block (issue #442): searched from the entity's own last
+# message, the tick's text being only the sentinel, and said so first, so
+# these memories are not mistaken for a response to anything the human said
+WAKEUP_RETRIEVAL_BLOCK_HEADER = (
+    "[HERE I AM MEMORY RETRIEVAL] (wakeup tick: searched from your own last "
+    "message, not from anything the human said) Memories from your past "
+    "conversations that surfaced as relevant to your last message:"
+)
 
 
 async def retrieve_for_prompt(
@@ -2070,6 +2090,8 @@ async def retrieve_for_prompt(
     conversation: Conversation,
     entity: EntityConfig,
     prompt: str,
+    *,
+    wakeup: bool = False,
 ) -> RetrievalResult:
     """
     Automatic semantic retrieval for a user prompt, mirroring the native
@@ -2099,10 +2121,26 @@ async def retrieve_for_prompt(
     matches suppressed as already linked here, and
     in_context_reflections_skipped the reflections dropped before the cut.
     Exceptions propagate; the route turns them into RETRIEVAL_FAILED.
+
+    wakeup (issue #442): a self-scheduled wakeup tick, whose prompt is
+    only the sentinel and arrives empty. The search runs from the entity's
+    last message alone — the same assistant-side query every prompt uses,
+    with no user-side query beside it — and the block's header says so.
+    Everything else is unchanged: back-fill, the same-conversation
+    exclusion, links and retrieval counts. With no message of the entity's
+    in this conversation to search from, the result is RETRIEVAL_SKIPPED.
     """
     entity_index = entity.index_name
     if not memory_service.is_configured(entity_id=entity_index):
-        return RetrievalResult(status=RETRIEVAL_UNCONFIGURED)
+        return RetrievalResult(status=RETRIEVAL_UNCONFIGURED, query=QUERY_NONE)
+
+    if wakeup:
+        prompt = ""
+    assistant_query = await _last_assistant_content(db, conversation.id)
+    if not (prompt or "").strip() and not (assistant_query or "").strip():
+        return RetrievalResult(status=RETRIEVAL_SKIPPED, query=QUERY_NONE)
+    query_kind = QUERY_LAST_MESSAGE if wakeup else QUERY_TURN
+    block_header = WAKEUP_RETRIEVAL_BLOCK_HEADER if wakeup else RETRIEVAL_BLOCK_HEADER
 
     archived_ids = await memory_service.get_archived_conversation_ids(
         db, entity_id=entity_index
@@ -2142,8 +2180,6 @@ async def retrieve_for_prompt(
             else 0
         ),
     )
-
-    assistant_query = await _last_assistant_content(db, conversation.id)
 
     # Back-fill: what is already in view is left out of the searches, which
     # deepen past it, so every pool's top N is new. passed_over collects the
@@ -2303,6 +2339,7 @@ async def retrieve_for_prompt(
             in_context_reflections_skipped=reflections_skipped,
             in_context_passed_over=passed_over_verbatim,
             backfill=backfill,
+            query=query_kind,
         )
     similarities = {item["mem_data"]["id"]: item["candidate"]["score"] for item in selected}
 
@@ -2345,8 +2382,10 @@ async def retrieve_for_prompt(
         )["content"]
         for mem_data in mem_datas
     ]
-    block = RETRIEVAL_BLOCK_HEADER + "\n\n" + "\n\n".join(texts)
-    summary = render_retrieval_summary(mem_datas, revision_notes, similarities)
+    block = block_header + "\n\n" + "\n\n".join(texts)
+    summary = render_retrieval_summary(
+        mem_datas, revision_notes, similarities, wakeup=wakeup
+    )
     # One entry per memory, in rank order, each with its rendered marker and
     # its summary line: the hook fits the block to its stdout budget from
     # these — whole markers while they fit, summary lines for the rest —
@@ -2367,12 +2406,13 @@ async def retrieve_for_prompt(
         context=block,
         count=len(selected),
         summary=summary,
-        header=RETRIEVAL_BLOCK_HEADER,
+        header=block_header,
         items=items,
         already_in_context=skipped,
         in_context_reflections_skipped=reflections_skipped,
         in_context_passed_over=passed_over_verbatim,
         backfill=backfill,
+        query=query_kind,
     )
 
 
@@ -2406,6 +2446,8 @@ def render_retrieval_summary(
     mem_datas: List[Dict[str, Any]],
     revision_notes: Optional[Dict[str, str]] = None,
     similarities: Optional[Dict[str, float]] = None,
+    *,
+    wakeup: bool = False,
 ) -> str:
     """
     A compact inline stand-in for a spilled retrieval block: one summary
@@ -2424,9 +2466,15 @@ def render_retrieval_summary(
     ]
     count = len(mem_datas)
     plural = "memories" if count != 1 else "memory"
+    relevant_to = (
+        "your own last message (wakeup tick: nothing the human said was "
+        "searched)"
+        if wakeup
+        else "this prompt"
+    )
     return (
         f"[HERE I AM MEMORY RETRIEVAL] {count} {plural} from your past "
-        "conversations surfaced as relevant to this prompt:\n" + "\n".join(lines)
+        f"conversations surfaced as relevant to {relevant_to}:\n" + "\n".join(lines)
     )
 
 

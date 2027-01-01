@@ -150,12 +150,16 @@ def test_no_stamp_on_spill_branch(tmp_path):
 
 
 def test_wakeup_tick_prints_skipped_line_not_matched_zero():
+    # A tick skipped because nothing of the entity's is there to search
+    # from (issue #442: a tick otherwise searches from the last message)
     out, called = run_hook(
-        "[WAKEUP] tick", body={"context": "", "retrieval_status": "skipped"}
+        "[WAKEUP] tick",
+        body={"context": "", "retrieval_status": "skipped", "retrieval_query": "none"},
     )
     assert called
     assert lines(out) == [
-        f"{NO_RETRIEVAL} (wakeup tick); {HINT}",
+        f"{NO_RETRIEVAL} (wakeup tick, and no message of yours in this "
+        f"conversation yet to search from); {HINT}",
     ]
     assert "matched: 0" not in out
 

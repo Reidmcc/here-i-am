@@ -9,7 +9,10 @@ sentinel-carrying prompt from recording and retrieval entirely (a repeated
 self-addressed timer is closer to a tool action than to talk). The backend
 is still pinged on a wakeup tick, so the incremental notes sync and the
 sibling-reflections mailbox keep running through a loop session that may
-see no typed prompt for hours.
+see no typed prompt for hours, and (issue #442) the backend searches
+memory from the entity's own last message: the hook sends a wakeup flag,
+never the sentinel text, and words every stamp for a tick from what the
+backend says the search was built from (retrieval_query).
 
 Hook-level tests run the hook as a subprocess with hook_util.post_backend
 stubbed (the stub records the payload it was handed), mirroring
@@ -131,16 +134,108 @@ def test_wakeup_tick_records_nothing_but_pings_backend(tmp_path):
     out, payload = run_hook(
         "[WAKEUP] Continue the standing Substack engagement loop.",
         tmp_path,
-        body={"context": "", "retrieval_status": "skipped"},
+        body={
+            "context": "", "retrieval_status": "skipped", "retrieval_query": "none",
+        },
     )
     assert payload is not None, "backend must still be pinged on a tick"
     assert payload["prompt"] == ""
     assert payload["peer_messages"] == []
-    # A tick's only output is the no-retrieval stamp (issue #326): the
-    # silence that caused the 08-29 near-miss now says what it is
+    assert payload["message_id"] is None
+    # The flag, never the sentinel text (issue #442)
+    assert payload["wakeup"] is True
+    # A tick the backend had nothing to search from for: the no-retrieval
+    # stamp (issue #326) says why, so the silence says what it is
     assert out.strip() == (
         "[HERE I AM] No automatic retrieval ran for this prompt (wakeup "
-        "tick); use memory_query if you need recall."
+        "tick, and no message of yours in this conversation yet to search "
+        "from); use memory_query if you need recall."
+    )
+
+
+def test_wakeup_tick_skipped_by_an_older_backend_says_so(tmp_path):
+    # A backend not restarted since the pull reports no retrieval_query;
+    # its skip must not be read as "nothing of yours to search from"
+    out, _ = run_hook(
+        "[WAKEUP] tick", tmp_path, body={"context": "", "retrieval_status": "skipped"},
+    )
+    assert out.strip() == (
+        "[HERE I AM] No automatic retrieval ran for this prompt (wakeup "
+        "tick; the backend predates retrieval on ticks); use memory_query "
+        "if you need recall."
+    )
+
+
+def test_typed_prompt_is_not_flagged_as_a_tick(tmp_path):
+    _, payload = run_hook("good morning", tmp_path)
+    assert payload["wakeup"] is False
+
+
+def test_wakeup_tick_prints_the_block_searched_from_the_last_message(tmp_path):
+    header = (
+        "[HERE I AM MEMORY RETRIEVAL] (wakeup tick: searched from your own "
+        "last message, not from anything the human said) Memories from your "
+        "past conversations that surfaced as relevant to your last message:"
+    )
+    block = header + "\n\n[MEMORY abc12345 from 2026-12-21 - a comment]\nwords\n[/MEMORY]"
+    out, _ = run_hook(
+        "[WAKEUP] continue",
+        tmp_path,
+        body={
+            "context": block,
+            "memories_retrieved": 1,
+            "retrieval_status": "ran",
+            "retrieval_query": "last_message",
+        },
+    )
+    assert out.strip().startswith(header)
+    assert "words" in out
+    assert "No automatic retrieval ran" not in out
+    assert "Start it with [WAKEUP]" not in out
+
+
+def test_wakeup_tick_matched_nothing_says_what_it_searched_from(tmp_path):
+    out, _ = run_hook(
+        "[WAKEUP] continue",
+        tmp_path,
+        body={
+            "context": "", "retrieval_status": "ran", "retrieval_query": "last_message",
+        },
+    )
+    assert out.strip() == (
+        "[HERE I AM MEMORY RETRIEVAL] matched: 0 (retrieval ran from your own "
+        "last message, wakeup tick; nothing surfaced above threshold)."
+    )
+
+
+def test_wakeup_tick_matched_only_in_view_says_what_it_searched_from(tmp_path):
+    out, _ = run_hook(
+        "[WAKEUP] continue",
+        tmp_path,
+        body={
+            "context": "", "retrieval_status": "ran", "retrieval_query": "last_message",
+            "already_in_context": 2,
+        },
+    )
+    assert out.strip() == (
+        "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran from your "
+        "own last message, wakeup tick; 2 matches already in context)."
+    )
+
+
+def test_wakeup_tick_failed_retrieval_does_not_claim_a_recording(tmp_path):
+    out, _ = run_hook(
+        "[WAKEUP] continue",
+        tmp_path,
+        body={
+            "context": "", "retrieval_status": "failed",
+            "retrieval_query": "last_message", "retrieval_error": "boom",
+        },
+    )
+    assert out.strip() == (
+        "[HERE I AM] Memory retrieval FAILED for this wakeup tick (boom). "
+        "Nothing needed recording, but no memories were searched from your "
+        "last message; use memory_query if you need recall."
     )
 
 
@@ -192,6 +287,8 @@ def test_unreachable_backend_notice_is_accurate_for_a_tick(tmp_path):
     assert "[HERE I AM]" in out
     assert "wakeup tick" in out
     assert "NOT recorded" not in out
+    # What a tick loses now includes the search from the last message
+    assert "no memories were searched from your last message" in out
 
 
 # --- The standing sentinel reminder: the convention only works if the

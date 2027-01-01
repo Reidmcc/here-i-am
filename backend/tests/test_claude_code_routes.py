@@ -2939,6 +2939,186 @@ class TestSplitRolePools:
         assert [c.kwargs["role_filter"] for c in search.await_args_list] == [None]
 
 
+
+class TestWakeupRetrieval:
+    """Issue #442: a wakeup tick records nothing (issue #318) but searches
+    memory from the entity's own last message, the same assistant-side
+    query every prompt uses, with no user-side query beside it; the block's
+    header says so, and the response names what the search was built from
+    (retrieval_query)."""
+
+    async def _open_room(self, async_client, db_session, last_words=None):
+        """A Claude Code conversation with one recorded prompt and, when
+        given, the entity's last message after it."""
+        session_id = str(uuid.uuid4())
+        response = await async_client.post(
+            "/api/claude-code/retrieve",
+            json={"session_id": session_id, "prompt": "opening prompt"},
+        )
+        conversation_id = response.json()["conversation_id"]
+        if last_words is not None:
+            db_session.add(Message(
+                conversation_id=conversation_id,
+                role=MessageRole.ASSISTANT,
+                content=last_words,
+                speaker_entity_id="test-entity",
+                created_at=datetime.utcnow() + timedelta(seconds=1),
+            ))
+            await db_session.commit()
+        return session_id, conversation_id
+
+    async def _rows(self, db_session, conversation_id):
+        result = await db_session.execute(
+            select(Message.content).where(Message.conversation_id == conversation_id)
+        )
+        return sorted(row[0] for row in result.all())
+
+    async def _tick(self, async_client, session_id, ranked=None, wakeup=True, fail=False):
+        with patch("app.services.claude_code_mode.memory_service") as mock_memory:
+            TestSplitRolePools._configure(mock_memory, ranked or [])
+            if fail:
+                mock_memory.search_memories = AsyncMock(
+                    side_effect=RuntimeError("pinecone down")
+                )
+            response = await async_client.post(
+                "/api/claude-code/retrieve",
+                json={"session_id": session_id, "prompt": "", "wakeup": wakeup},
+            )
+            calls = sorted(
+                (c.kwargs["role_filter"], c.kwargs["query"])
+                for c in mock_memory.search_memories.await_args_list
+            )
+            retrieved = [
+                call.args[0] for call in mock_memory.update_retrieval_count.await_args_list
+            ]
+        assert response.status_code == 200
+        return response.json(), calls, retrieved
+
+    async def test_tick_searches_from_the_last_message_alone(
+        self, async_client, db_session, monkeypatch
+    ):
+        TestSplitRolePools._settings(monkeypatch)
+        session_id, conversation_id = await self._open_room(
+            async_client, db_session, last_words="Next I'll read Sol's essay."
+        )
+        before = await self._rows(db_session, conversation_id)
+
+        body, calls, retrieved = await self._tick(
+            async_client, session_id, TestSplitRolePools.ENTITY_HEAVY
+        )
+
+        # The assistant query alone, against both pools; no user query
+        assert calls == [
+            ("ai", "Next I'll read Sol's essay."),
+            ("human", "Next I'll read Sol's essay."),
+        ]
+        assert body["retrieval_status"] == "ran"
+        assert body["retrieval_query"] == "last_message"
+        assert body["memories_retrieved"] == 6
+        # Retrieval counts and links update as on any retrieval
+        assert retrieved == ["a-1", "a-2", "a-3", "h-1", "h-2", "h-3"]
+        # The block says what it was searched from, first
+        assert body["context_header"] == cc_mode_module().WAKEUP_RETRIEVAL_BLOCK_HEADER
+        assert body["context"].startswith(
+            "[HERE I AM MEMORY RETRIEVAL] (wakeup tick: searched from your own "
+            "last message, not from anything the human said)"
+        )
+        assert "relevant to your own last message (wakeup tick" in body["context_summary"]
+        # Nothing is recorded for the tick itself
+        assert body["human_message_id"] is None
+        assert body["peer_message_ids"] == []
+        assert await self._rows(db_session, conversation_id) == before
+
+    async def test_tick_with_nothing_of_the_entitys_to_search_from_is_skipped(
+        self, async_client, db_session, monkeypatch
+    ):
+        TestSplitRolePools._settings(monkeypatch)
+        session_id, _ = await self._open_room(async_client, db_session)
+        body, calls, _ = await self._tick(async_client, session_id)
+        assert calls == []
+        assert body["retrieval_status"] == "skipped"
+        assert body["retrieval_query"] == "none"
+        assert body["context"] == ""
+
+    async def test_a_sibling_letter_is_not_the_entitys_last_message(
+        self, async_client, db_session, monkeypatch
+    ):
+        # The letter recorded after the entity spoke is what a sibling
+        # sent, not what this session last said (_last_assistant_content)
+        TestSplitRolePools._settings(monkeypatch)
+        session_id, conversation_id = await self._open_room(
+            async_client, db_session, last_words="my own words"
+        )
+        db_session.add(Message(
+            conversation_id=conversation_id,
+            role=MessageRole.ASSISTANT,
+            content="a sister's letter",
+            speaker_entity_id="test-entity",
+            sibling_session="Porch",
+            created_at=datetime.utcnow() + timedelta(seconds=5),
+        ))
+        await db_session.commit()
+        _, calls, _ = await self._tick(async_client, session_id)
+        assert {query for _pool, query in calls} == {"my own words"}
+
+    async def test_empty_prompt_without_the_flag_is_still_skipped(
+        self, async_client, db_session, monkeypatch
+    ):
+        # An older hook sends no flag; a bare slash command is not a tick
+        TestSplitRolePools._settings(monkeypatch)
+        session_id, _ = await self._open_room(
+            async_client, db_session, last_words="my own words"
+        )
+        body, calls, _ = await self._tick(async_client, session_id, wakeup=False)
+        assert calls == []
+        assert body["retrieval_status"] == "skipped"
+        assert body["retrieval_query"] == "none"
+
+    async def test_tick_search_failure_is_reported_not_raised(
+        self, async_client, db_session, monkeypatch
+    ):
+        TestSplitRolePools._settings(monkeypatch)
+        session_id, conversation_id = await self._open_room(
+            async_client, db_session, last_words="my own words"
+        )
+        before = await self._rows(db_session, conversation_id)
+        body, _, _ = await self._tick(async_client, session_id, fail=True)
+        assert body["retrieval_status"] == "failed"
+        assert body["retrieval_query"] == "last_message"
+        assert "RuntimeError: pinecone down" in body["retrieval_error"]
+        assert await self._rows(db_session, conversation_id) == before
+
+    async def test_tick_with_memory_unconfigured_says_so(self, async_client, db_session):
+        # Pinecone is unconfigured in the test environment
+        session_id, _ = await self._open_room(
+            async_client, db_session, last_words="my own words"
+        )
+        response = await async_client.post(
+            "/api/claude-code/retrieve",
+            json={"session_id": session_id, "prompt": "", "wakeup": True},
+        )
+        body = response.json()
+        assert body["retrieval_status"] == "unconfigured"
+        assert body["retrieval_query"] == "none"
+
+    async def test_a_typed_prompt_reports_the_turn_query(self, async_client, monkeypatch):
+        TestSplitRolePools._settings(monkeypatch)
+        with patch("app.services.claude_code_mode.memory_service") as mock_memory:
+            TestSplitRolePools._configure(mock_memory, TestSplitRolePools.ENTITY_HEAVY)
+            response = await async_client.post(
+                "/api/claude-code/retrieve",
+                json={"session_id": str(uuid.uuid4()), "prompt": "hello"},
+            )
+        body = response.json()
+        assert body["retrieval_query"] == "turn"
+        assert body["context_header"] == cc_mode_module().RETRIEVAL_BLOCK_HEADER
+
+
+def cc_mode_module():
+    from app.services import claude_code_mode
+
+    return claude_code_mode
+
 def cc_conv_id(session_id):
     """The deterministic conversation id a session gets when nothing is
     adopted."""

@@ -244,6 +244,11 @@ class RetrieveRequest(BaseModel):
     # The tag when the prompt's words open with a wrapper the hook doesn't
     # recognize (issue #376): still recorded as the human, but logged
     unrecognized_wrapper: Optional[str] = None
+    # A self-scheduled wakeup tick the hook dropped (issue #318): prompt is
+    # empty and nothing is recorded, but retrieval runs from the entity's
+    # own last message (issue #442). The hook sends the flag, never the
+    # sentinel text
+    wakeup: bool = False
     # Live-session snapshot for the rooms registry (see SessionStartRequest)
     sessions: List[SessionObservationIn] = []
     # Fork-adoption lineage hints (issue #357; see SessionStartRequest)
@@ -276,13 +281,20 @@ class RetrieveResponse(BaseModel):
     peer_message_ids: List[str] = []
     # Whether automatic retrieval happened (issue #326): "ran" (context and
     # memories_retrieved say what it found), "skipped" (nothing to query —
-    # a wakeup tick's empty prompt or a bare slash command), "unconfigured"
+    # a bare slash command, or a wakeup tick in a conversation with no
+    # message of the entity's to search from), "unconfigured"
     # (memory is off for this entity), or "failed" (the search raised;
     # retrieval_error says why — the prompt was still recorded). The hook
     # prints a distinct one-liner for each empty outcome, so its silence
     # never has to be read as "nothing matched".
     retrieval_status: str = cc.RETRIEVAL_RAN
     retrieval_error: str = ""
+    # What the search was built from (issue #442): "turn" (the turn's new
+    # content beside the entity's last message), "last_message" (a wakeup
+    # tick: the entity's last message alone), or "none" (no search ran).
+    # The hook words a tick's stamps from it; its absence means a backend
+    # that predates retrieval on ticks
+    retrieval_query: str = cc.QUERY_TURN
     # Verbatim matches that made the re-ranked top-k but were already linked
     # into this conversation (suppressed without backfill, like native mode)
     already_in_context: int = 0
@@ -730,7 +742,16 @@ async def retrieve(
         # wakeup tick the hook dropped (issue #318: the entity's own timer
         # firing is not talk, so it never enters the archive). Wakeup-driven
         # loop sessions can run for hours on ticks alone, so the mailbox
-        # count and the incremental notes sync still run here.
+        # count and the incremental notes sync still run here, and a tick
+        # searches memory from the entity's own last message (issue #442):
+        # for a loop room most turns are ticks, and without it its past
+        # meets it only when it thinks to go and look.
+        if data.wakeup:
+            retrieval = await _run_retrieval(db, conversation, entity, "", wakeup=True)
+        else:
+            retrieval = cc.RetrievalResult(
+                status=cc.RETRIEVAL_SKIPPED, query=cc.QUERY_NONE
+            )
         sibling_reflections = await cc.count_new_sibling_reflections(
             db, conversation, entity
         )
@@ -740,13 +761,11 @@ async def retrieve(
         return RetrieveResponse(
             conversation_id=str(conversation.id),
             human_message_id=None,
-            context="",
-            memories_retrieved=0,
             new_sibling_reflections=sibling_reflections,
-            retrieval_status=cc.RETRIEVAL_SKIPPED,
             rooms_notice=rooms_notice,
             rooms_error=rooms_error,
             adoption_notice=adoption_text,
+            **_retrieval_fields(retrieval),
             **_index_fields(index),
         )
 
@@ -802,24 +821,7 @@ async def retrieve(
     # conversation, so the rows just recorded can't surface as results)
     query_parts = [prompt] if record_prompt else []
     query_parts.extend(peer.content for peer in peer_messages)
-    try:
-        retrieval = await cc.retrieve_for_prompt(
-            db, conversation, entity, "\n\n".join(query_parts)
-        )
-    except Exception as e:
-        # The turn's rows are already committed above, so a 500 here would
-        # make the hook's unreachable-backend notice ("NOT recorded") lie.
-        # Report the failure in the response instead: the hook prints it as
-        # its own distinct line, and the mailbox count and notes sync below
-        # still run.
-        logger.exception(
-            f"[CC MODE] Automatic retrieval failed for conversation "
-            f"{str(conversation.id)[:8]}...: {e}"
-        )
-        retrieval = cc.RetrievalResult(
-            status=cc.RETRIEVAL_FAILED,
-            error=f"{e.__class__.__name__}: {e}"[:300],
-        )
+    retrieval = await _run_retrieval(db, conversation, entity, "\n\n".join(query_parts))
 
     sibling_reflections = await cc.count_new_sibling_reflections(
         db, conversation, entity
@@ -842,24 +844,58 @@ async def retrieve(
     return RetrieveResponse(
         conversation_id=str(conversation.id),
         human_message_id=str(human_msg.id) if human_msg else None,
-        context=retrieval.context,
-        memories_retrieved=retrieval.count,
-        context_summary=retrieval.summary,
-        context_header=retrieval.header,
-        context_items=[ContextItem(**item) for item in retrieval.items],
         new_sibling_reflections=sibling_reflections,
         peer_message_ids=peer_message_ids,
-        retrieval_status=retrieval.status,
-        retrieval_error=retrieval.error,
-        already_in_context=retrieval.already_in_context,
-        in_context_reflections_skipped=retrieval.in_context_reflections_skipped,
-        retrieval_backfill=retrieval.backfill,
-        in_context_passed_over=retrieval.in_context_passed_over,
         rooms_notice=rooms_notice,
         rooms_error=rooms_error,
         adoption_notice=adoption_text,
+        **_retrieval_fields(retrieval),
         **_index_fields(index),
     )
+
+
+async def _run_retrieval(
+    db: AsyncSession, conversation, entity, query: str, *, wakeup: bool = False
+) -> "cc.RetrievalResult":
+    """
+    Automatic retrieval for /retrieve, with a failure reported rather than
+    raised. On a recorded turn the rows are already committed, so a 500
+    would make the hook's unreachable-backend notice ("NOT recorded") lie;
+    on a wakeup tick nothing was recorded, but the mailbox count and notes
+    sync after it still have to run. The hook prints the failure as its own
+    distinct line either way.
+    """
+    try:
+        return await cc.retrieve_for_prompt(
+            db, conversation, entity, query, wakeup=wakeup
+        )
+    except Exception as e:
+        logger.exception(
+            f"[CC MODE] Automatic retrieval failed for conversation "
+            f"{str(conversation.id)[:8]}...: {e}"
+        )
+        return cc.RetrievalResult(
+            status=cc.RETRIEVAL_FAILED,
+            error=f"{e.__class__.__name__}: {e}"[:300],
+            query=cc.QUERY_LAST_MESSAGE if wakeup else cc.QUERY_TURN,
+        )
+
+
+def _retrieval_fields(retrieval: "cc.RetrievalResult") -> Dict[str, object]:
+    return {
+        "context": retrieval.context,
+        "memories_retrieved": retrieval.count,
+        "context_summary": retrieval.summary,
+        "context_header": retrieval.header,
+        "context_items": [ContextItem(**item) for item in retrieval.items],
+        "retrieval_status": retrieval.status,
+        "retrieval_error": retrieval.error,
+        "retrieval_query": retrieval.query or cc.QUERY_TURN,
+        "already_in_context": retrieval.already_in_context,
+        "in_context_reflections_skipped": retrieval.in_context_reflections_skipped,
+        "retrieval_backfill": retrieval.backfill,
+        "in_context_passed_over": retrieval.in_context_passed_over,
+    }
 
 
 def _index_fields(index: "cc.IndexOutcome") -> Dict[str, object]:
