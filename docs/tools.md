@@ -69,6 +69,20 @@ and provenance label, whether it was withdrawn or restored, when, and the
 note — never its title or content. Same anchor, same once-only rule, same
 loud failure.
 
+Deleted words are just as invisible from inside, and deleting a conversation
+takes its archive stamp with it. So each of the researcher's permanent
+deletions — a whole conversation, a single memory, a message with its
+response — leaves a tombstone (`MemoryDeletion`, one per entity whose
+experience held the words; issue #433), and the same session start carries a
+`[MEMORY DELETION NOTICE]`: the span of dates, how many messages and whose,
+the provenance label, when, and the optional note. Never the title or
+content. A conversation archived and deleted before the entity's next session
+gets one line, the deletion. Edits and regenerates leave no notice (they are
+ordinary use), but an edited message is stamped `edited_at`, and
+`memory_read` / `memory_neighbors` / `memory_find` show it in the row header
+(`edited by the researcher <time>`), so the changed words are never presented
+as the original.
+
 Every retrieved memory — in `[MEMORY]` context markers and in `memory_query`
 results — is labeled with the experience it was formed in: `via Here I Am`
 (a native conversation) or `via Claude Code` (a Claude Code mode session).

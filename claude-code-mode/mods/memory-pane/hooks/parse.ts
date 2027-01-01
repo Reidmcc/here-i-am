@@ -41,7 +41,7 @@ const HARNESS_FILE = /Full output saved to: ([^\r\n]+?)\s*$/gm
 
 // The hooks' own lines worth showing: stamps, notices, failures. The long
 // identity paragraphs are left to the raw view.
-const STAMP = /^\[(HERE I AM[^\]]*|MEMORY (?:STATUS|ARCHIVE) NOTICE)\] ?(.*)$/
+const STAMP = /^\[(HERE I AM[^\]]*|MEMORY (?:STATUS|ARCHIVE|DELETION) NOTICE)\] ?(.*)$/
 
 // The memory tools head each result "--- Memory xxxxxxxx (" (memory_neighbors
 // marks its target "--- >> Memory"), the shape memory_tools' reload parser keys on
@@ -171,7 +171,7 @@ export function entryKind(event: string, text: string, source?: string): Entry['
 
 /** Is this row one of the Here I Am hooks' own? */
 export function isOurs(text: string): boolean {
-  return /\[(HERE I AM|MEMORY (STATUS|ARCHIVE) NOTICE|MEMORY [0-9a-f]{6,} )/.test(text)
+  return /\[(HERE I AM|MEMORY (STATUS|ARCHIVE|DELETION) NOTICE|MEMORY [0-9a-f]{6,} )/.test(text)
 }
 
 /**

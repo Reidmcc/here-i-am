@@ -18,6 +18,7 @@ from app.models import (
     ConversationEntity,
     ConversationIdAlias,
     ConversationMemoryLink,
+    MemoryDeletion,
     MemoryLink,
     Message,
     MessageRole,
@@ -28,6 +29,8 @@ from app.services.memory_context import (
     SINCE_LAST_SESSION,
     format_archive_change_notice,
     format_archive_nothing_changed,
+    format_deletion_nothing_changed,
+    format_deletion_notice,
     format_memory_link_lines,
     format_status_change_notice,
     format_status_nothing_changed,
@@ -753,6 +756,7 @@ class MemoryService:
         revises: Optional[List[str]] = None,
         cites: Optional[List[str]] = None,
         correspondence: Optional[Dict[str, Any]] = None,
+        edited_at: Optional[datetime] = None,
         db: Optional[AsyncSession] = None,
     ) -> bool:
         """
@@ -784,6 +788,10 @@ class MemoryService:
                 (correspondent, correspondent_channel,
                 correspondent_letter_id, correspondent_sent_at), mirrored
                 into metadata so restore-from-vectors can recover them.
+            edited_at: When the researcher edited the words
+                (Message.edited_at, issue #433), mirrored like model so
+                restore-from-vectors doesn't bring changed words back as
+                the original. Retrieval never reads it from here.
             db: The caller's session, for a message already committed.
                 Given it, a failed store is queued (PendingMemoryStore) and
                 committed, so retry_pending_stores puts the message into
@@ -804,6 +812,7 @@ class MemoryService:
                 message_id, conversation_id, role, content, created_at,
                 sibling_session=sibling_session, model=model,
                 revises=revises, cites=cites, correspondence=correspondence,
+                edited_at=edited_at,
             )
         except Exception as e:
             # A record that can't be built can't be queued either: there is
@@ -852,6 +861,7 @@ class MemoryService:
         revises: Optional[List[str]] = None,
         cites: Optional[List[str]] = None,
         correspondence: Optional[Dict[str, Any]] = None,
+        edited_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """The Pinecone record store_memory sends."""
         # Create content preview for metadata
@@ -873,6 +883,8 @@ class MemoryService:
             record["sibling_session"] = sibling_session
         if model:
             record["model"] = model
+        if edited_at:
+            record["edited_at"] = edited_at.isoformat()
         if revises:
             record["revises"] = [str(mid) for mid in revises]
         if cites:
@@ -2590,6 +2602,7 @@ class MemoryService:
             **message.correspondence_fields(),
             "source": conversation.source or "native",
             "model": message.model,
+            "edited_at": message.edited_at.isoformat() if message.edited_at else None,
         }
 
     # Page weight of a row rendered as an in-context pointer (header only)
@@ -3446,6 +3459,104 @@ class MemoryService:
         )
         return format_archive_change_notice(changes, since=since)
 
+    async def get_researcher_deletions(
+        self,
+        db: AsyncSession,
+        entity_id: str,
+        since: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        The researcher's permanent deletions told to this entity (issue
+        #433), optionally only after `since`, oldest first: the tombstones
+        the deleting routes write (MemoryDeletion), one per entity whose
+        experience held the words, so this is a plain filter on entity_id.
+
+        A whole conversation deleted in the window absorbs earlier message-
+        level deletions from it: one line says the conversation is gone,
+        and its messages were part of it. The conversation's record was
+        written from the messages it still had, so each absorbed record is
+        folded in — count, span, whose words, and its note — or the line
+        would understate what was lost. (A conversation archived and then
+        deleted needs no such step — the archive stamp went with the row.)
+        """
+        conditions = [MemoryDeletion.entity_id == entity_id]
+        if since is not None:
+            conditions.append(MemoryDeletion.deleted_at > since)
+        records = (await db.execute(
+            select(MemoryDeletion)
+            .where(*conditions)
+            .order_by(MemoryDeletion.deleted_at.asc(), MemoryDeletion.id.asc())
+        )).scalars().all()
+        def as_dict(r: MemoryDeletion) -> Dict[str, Any]:
+            return {
+                "kind": r.kind,
+                "source": r.source or "native",
+                "created_at": r.conversation_created_at,
+                "first_message_at": r.first_message_at,
+                "last_message_at": r.last_message_at,
+                "message_count": r.message_count,
+                "role_counts": dict(r.role_counts or {}),
+                "deleted_at": r.deleted_at,
+                "notes": [r.note] if r.note else [],
+            }
+
+        whole = {r.conversation_id: as_dict(r) for r in records if r.kind == "conversation"}
+        deletions = []
+        absorbed: Dict[str, List[MemoryDeletion]] = {}
+        for r in records:
+            if r.kind == "conversation":
+                deletions.append(whole[r.conversation_id])
+            elif r.conversation_id in whole:
+                absorbed.setdefault(r.conversation_id, []).append(r)
+            else:
+                deletions.append(as_dict(r))
+        for conversation_id, parts in absorbed.items():
+            target = whole[conversation_id]
+            for r in parts:
+                target["message_count"] += r.message_count
+                for key, count in (r.role_counts or {}).items():
+                    target["role_counts"][key] = target["role_counts"].get(key, 0) + count
+                for key, pick in (("first_message_at", min), ("last_message_at", max)):
+                    moments = [m for m in (target[key], getattr(r, key)) if m is not None]
+                    target[key] = pick(moments) if moments else None
+            # The earlier notes first, in the order they were left
+            target["notes"] = [r.note for r in parts if r.note] + target["notes"]
+        for deletion in deletions:
+            notes = list(dict.fromkeys(deletion.pop("notes")))
+            deletion["note"] = " / ".join(notes) if notes else None
+        return deletions
+
+    async def build_deletion_notice(
+        self,
+        db: AsyncSession,
+        entity_id: str,
+        exclude_conversation_id: Optional[str] = None,
+        anchor: Any = _ANCHOR_UNSET,
+        since: str = SINCE_LAST_SESSION,
+    ) -> Optional[str]:
+        """
+        The session-start notice of the researcher's permanent deletions
+        since the entity's last session, or None when there are none — the
+        same anchor and rules as the status and archive notices.
+
+        The anchor is computed from conversations that still exist, so
+        deleting the one that set it moves it back and some older changes
+        are told again: the safe direction, since the deletion itself is
+        always after the anchor it moved.
+        """
+        if anchor is _ANCHOR_UNSET:
+            anchor = await self.get_last_session_anchor(
+                db, entity_id, exclude_conversation_id=exclude_conversation_id
+            )
+        deletions = await self.get_researcher_deletions(db, entity_id, since=anchor)
+        if not deletions:
+            return None
+        logger.info(
+            f"[MEMORY] Deletion notice: {len(deletions)} deletion(s) for "
+            f"entity={entity_id} since {anchor.isoformat() if anchor else 'ever'}"
+        )
+        return format_deletion_notice(deletions, since=since)
+
     async def build_researcher_change_notices(
         self,
         db: AsyncSession,
@@ -3457,18 +3568,19 @@ class MemoryService:
     ) -> List[str]:
         """
         Every session-start notice of a change the researcher made to the
-        entity's memory — memory status overrides, then archived/unarchived
-        conversations — for the native first turn and the Claude Code
-        blocks (identity, post-compaction) to deliver the same way.
+        entity's memory — memory status overrides, archived/unarchived
+        conversations, then permanent deletions (issue #433) — for the
+        native first turn and the Claude Code blocks (identity,
+        post-compaction) to deliver the same way.
 
         The window is "since your last session" (get_last_session_anchor,
-        computed once so the two notices agree) unless the caller passes
+        computed once so the notices agree) unless the caller passes
         its own `anchor` and names it in `since` — a compacted Claude Code
         session is told what changed since *it* was last told.
 
         Never raises. Silence would have to mean "nothing changed", so each
         check that fails is reported in place of its notice, one failing
-        doesn't hide the other, and a failed anchor is reported by both.
+        doesn't hide the others, and a failed anchor is reported by all.
         With report_nothing, a check that ran and found nothing says so
         too, like a retrieval that matched nothing. Every caller passes it
         now: the native first turn could only afford to since its notice is
@@ -3488,6 +3600,13 @@ class MemoryService:
                 f"({error}). If it matters, ask the researcher."
             )
 
+        def deletion_failed(error: Exception) -> str:
+            return (
+                "[MEMORY DELETION NOTICE] Could not check whether the "
+                "researcher permanently deleted any of your conversations or "
+                f"messages {since} ({error}). If it matters, ask the researcher."
+            )
+
         if anchor is _ANCHOR_UNSET:
             try:
                 anchor = await self.get_last_session_anchor(
@@ -3495,7 +3614,7 @@ class MemoryService:
                 )
             except Exception as e:
                 logger.error(f"[MEMORY] Last-session anchor failed: {e}")
-                return [status_failed(e), archive_failed(e)]
+                return [status_failed(e), archive_failed(e), deletion_failed(e)]
 
         notices: List[str] = []
         for build, failed, nothing, label in (
@@ -3503,6 +3622,8 @@ class MemoryService:
              format_status_nothing_changed, "Status"),
             (self.build_archive_change_notice, archive_failed,
              format_archive_nothing_changed, "Archive"),
+            (self.build_deletion_notice, deletion_failed,
+             format_deletion_nothing_changed, "Deletion"),
         ):
             try:
                 notice = await build(

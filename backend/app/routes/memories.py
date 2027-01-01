@@ -12,6 +12,12 @@ from app.config import settings
 from app.database import get_db
 from app.models import Conversation, Message, MessageRole
 from app.services import memory_service, vector_rebuild_service
+from app.services.deletion_records import (
+    DeletionNote,
+    delete_vectors,
+    experience_entity_ids,
+    record_messages_deletion,
+)
 from app.services.local_time import configured_zone, read_in_zone
 from app.services.memory_service import STATUS_SET_BY_RESEARCHER, load_memory_links
 
@@ -837,12 +843,16 @@ async def get_memory(
 @router.delete("/{memory_id}")
 async def delete_memory(
     memory_id: str,
+    change: Optional[DeletionNote] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
     Delete a specific memory.
 
-    This removes the memory from both the SQL database and vector store.
+    This removes the memory from both the SQL database and vector store
+    (every index holding a copy), and leaves a tombstone so the entity is
+    told at its next session (issue #433): when it was from, whose, the
+    source, and the optional note — never the content.
     """
     # Get message with its conversation to determine entity_id
     result = await db.execute(
@@ -857,11 +867,16 @@ async def delete_memory(
 
     message, conversation = row
 
-    # Delete from vector store for the correct entity
+    # Delete from vector store: each index holding a copy (a multi-entity
+    # room's human rows are in every participant's)
+    entity_ids = await experience_entity_ids(db, conversation)
     if memory_service.is_configured():
-        await memory_service.delete_memory(memory_id, entity_id=conversation.entity_id)
+        await delete_vectors(memory_service, [memory_id], entity_ids, f"Deleting memory {memory_id}")
 
-    # Delete from SQL
+    # Delete from SQL, with its tombstone in the same commit
+    await record_messages_deletion(
+        db, conversation, [message], note=change.reason if change else None
+    )
     await db.delete(message)
     await db.commit()
 

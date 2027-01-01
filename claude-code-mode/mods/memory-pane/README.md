@@ -18,7 +18,8 @@ One entry per Here I Am hook row, newest first, and the newest one open:
 In each entry:
 
 - the hooks' own status lines: the retrieval stamp (`matched: N new …`), the
-  `[MEMORY STATUS NOTICE]` / `[MEMORY ARCHIVE NOTICE]`, failures
+  `[MEMORY STATUS NOTICE]` / `[MEMORY ARCHIVE NOTICE]` /
+  `[MEMORY DELETION NOTICE]`, failures
 - every memory: id, date, role label, provenance, link markers, the first
   line, and `open` for the full text as printed
 - where each memory was, which is the line that matters most:

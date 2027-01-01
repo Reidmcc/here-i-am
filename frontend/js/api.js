@@ -197,9 +197,12 @@ class ApiClient {
         return this.request(url);
     }
 
-    async deleteConversation(id) {
+    async deleteConversation(id, reason = null) {
+        // The optional reason is the researcher's note to the entity, quoted
+        // in the deletion notice it gets at its next session
         return this.request(`/conversations/${id}`, {
             method: 'DELETE',
+            ...(reason ? { body: { reason } } : {}),
         });
     }
 
@@ -533,9 +536,12 @@ class ApiClient {
         return this.request(`/memories/${id}`);
     }
 
-    async deleteMemory(id) {
+    async deleteMemory(id, reason = null) {
+        // The optional reason is the researcher's note to the entity, quoted
+        // in the deletion notice it gets at its next session
         return this.request(`/memories/${id}`, {
             method: 'DELETE',
+            ...(reason ? { body: { reason } } : {}),
         });
     }
 
@@ -619,9 +625,10 @@ class ApiClient {
         });
     }
 
-    async deleteMessage(messageId) {
+    async deleteMessage(messageId, reason = null) {
         return this.request(`/messages/${messageId}`, {
             method: 'DELETE',
+            ...(reason ? { body: { reason } } : {}),
         });
     }
 

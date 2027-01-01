@@ -467,6 +467,9 @@ class VectorRebuildService:
                 record[key] = value
         if msg.model:
             record["model"] = msg.model
+        if msg.edited_at:
+            # store_memory mirrors it, so a rebuild must too (issue #433)
+            record["edited_at"] = msg.edited_at.isoformat()
         for kind in (LINK_REVISES, LINK_CITES):
             if links and links.get(kind):
                 record[kind] = list(links[kind])
@@ -660,6 +663,7 @@ class VectorRebuildService:
                     ),
                     sibling_session=record.get("sibling_session"),
                     model=record.get("model"),
+                    edited_at=record.get("edited_at"),
                     **record.get("correspondence", {}),
                 )
             )
@@ -780,6 +784,15 @@ class VectorRebuildService:
         # was never attributed, and restore keeps it NULL rather than guess.
         model = str(metadata.get("model") or "").strip() or None
 
+        # When the researcher edited the words (issue #433), mirrored the
+        # same way; absent means as recorded
+        edited_at = None
+        try:
+            if metadata.get("edited_at"):
+                edited_at = datetime.fromisoformat(str(metadata["edited_at"]))
+        except ValueError:
+            pass
+
         # A letter exchanged with an outside correspondent (store_memory
         # mirrors the columns); only on rows that are letters
         correspondence: Dict[str, Any] = {}
@@ -824,6 +837,7 @@ class VectorRebuildService:
             "speaker_entity_id": speaker,
             "sibling_session": sibling_session,
             "model": model,
+            "edited_at": edited_at,
             "correspondence": correspondence,
             LINK_REVISES: links[LINK_REVISES],
             LINK_CITES: links[LINK_CITES],

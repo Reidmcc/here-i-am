@@ -379,6 +379,12 @@ describe('ApiClient', () => {
             );
         });
 
+        it('deleteConversation should send the note to the entity as reason', async () => {
+            await api.deleteConversation('conv-1', 'why');
+            const [, options] = global.fetch.mock.calls.at(-1);
+            expect(JSON.parse(options.body)).toEqual({ reason: 'why' });
+        });
+
         it('archiveConversation should POST', async () => {
             await api.archiveConversation('conv-1');
             expect(global.fetch).toHaveBeenCalledWith(

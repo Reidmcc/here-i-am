@@ -15,6 +15,7 @@ import {
     unarchiveConversation,
     deleteConversation,
     showArchiveModalForConversation,
+    showDeleteModal,
     loadArchivedConversations,
     renderConversationList,
 } from '../modules/conversations.js';
@@ -395,7 +396,28 @@ describe('Conversations Module', () => {
 
             await deleteConversation();
 
-            expect(window.api.deleteConversation).toHaveBeenCalledWith('conv-123');
+            expect(window.api.deleteConversation).toHaveBeenCalledWith('conv-123', null);
+        });
+
+        it('should pass the note to the entity, trimmed, when one is written', async () => {
+            const note = document.createElement('textarea');
+            note.id = 'delete-note';
+            document.body.appendChild(note);
+            try {
+                showDeleteModal('conv-123', 'Test Title');
+                expect(note.value).toBe('');
+                note.value = '  Deleted at their request.  ';
+                window.api.deleteConversation = vi.fn(() => Promise.resolve());
+                window.api.listArchivedConversations = vi.fn(() => Promise.resolve([]));
+
+                await deleteConversation();
+
+                expect(window.api.deleteConversation).toHaveBeenCalledWith(
+                    'conv-123', 'Deleted at their request.'
+                );
+            } finally {
+                note.remove();
+            }
         });
 
         it('should not delete if pendingDeleteId is not set', async () => {
