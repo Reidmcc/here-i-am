@@ -24,7 +24,7 @@
 - Post the findings as review comments on the PR (`gh pr review <N> --comment --body-file <file>`, or inline where the harness's review tooling supports it), so the ledger lives where the code is. Write the body to a scratchpad file first; the Bash wrapper mangles backticks in heredocs.
 - Open the review by naming the model you ran on ("Reviewed on Opus 5.5"), as your session's own context states it, never guessed. The house runs more than one model, and a reader weighs a review knowing which eyes it had.
 - Then send one short letter to the author workshop (address in `rooms.md`, or find it by the PR's branch name in the session list) saying the review is up and what the one thing you'd fix first is. Then stop. The author answers each finding in the PR, taken or declined with a reason; Pseudo reads the PR after that exchange. Don't wait for replies unless one arrives.
-- Never push to the author's branch. Never merge. Never touch `E:\here-i-am` (the live server directory; standing agreement, every room).
+- Never push to the author's branch. Never merge.
 - Read the clock before you write a time. This session runs at High effort.
 
 ## What done looks like
