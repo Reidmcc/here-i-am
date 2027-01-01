@@ -206,9 +206,12 @@ def test_typed_prompt_opens_with_the_time_then_the_memories():
 def test_wakeup_tick_gets_the_time():
     # Most of a loop session's turns are ticks; the tick is where the hour
     # is least known
-    out, _ = run_hook(prompt("[WAKEUP] continue"), body={"context": "", "retrieval_status": "skipped"})
+    out, _ = run_hook(
+        prompt("[WAKEUP] continue"),
+        body={"context": "", "retrieval_status": "skipped", "retrieval_query": "none"},
+    )
     assert out.startswith(NEW_YORK + "\n\n[HERE I AM] No automatic retrieval ran")
-    assert "(wakeup tick)" in out
+    assert "(wakeup tick," in out
 
 
 def test_harness_plumbing_gets_the_time_without_calling_the_backend():

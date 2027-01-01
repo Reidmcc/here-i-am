@@ -22,8 +22,10 @@ once so the loss of the turn's text is seen and can be acted on).
 Only `HIM_DISABLE`, the deliberate off switch, degrades silently. An empty
 retrieval is not silent either: when no memory block is injected, one line
 says why — `matched: 0` when a search ran and nothing surfaced, a "no
-automatic retrieval ran" line when nothing was asked (a wakeup tick, a bare
-slash command, harness plumbing), and distinct lines for memory being
+automatic retrieval ran" line when nothing was asked (a bare slash command,
+harness plumbing, a wakeup tick with no message of the entity's to search
+from; an ordinary tick searches from the entity's own last message and
+says so), and distinct lines for memory being
 unconfigured or the search failing — so the entity can tell "nothing
 matched" from "nothing was asked" and reach for `memory_query` when it
 matters. And a failure notice is never false: the backend records the

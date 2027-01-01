@@ -122,11 +122,13 @@ The integration has two channels:
      same way. Self-scheduled
      wakeup prompts — marked by the entity with the `[WAKEUP]` sentinel,
      since the harness marks them with nothing — are the entity's own timer
-     firing, not talk, and are dropped from recording and retrieval
-     entirely (see "Self-scheduled wakeup prompts" below). A prompt
+     firing, not talk, and are dropped from recording and never used as a
+     query (see "Self-scheduled wakeup prompts" below). A prompt
      that was nothing but plumbing skips recording and retrieval entirely;
-     a wakeup tick still pings `/retrieve` with an empty prompt so the
-     notes sync and the mailbox flag keep running through a loop session.
+     a wakeup tick still pings `/retrieve` with an empty prompt and a
+     `wakeup` flag, so the notes sync and the mailbox flag keep running
+     through a loop session and memory is searched from the entity's own
+     last message (issue #442).
      An empty retrieval is never silent (issue #326): whenever no memory
      block is printed, the hook prints one line saying why — `matched: 0`
      when a search ran and nothing surfaced (or `matched: 0 new` with the
@@ -134,8 +136,8 @@ The integration has two channels:
      in-context reflections hold no slot while verbatim matches do, issue
      #328; the same counts follow a printed block whenever either is
      nonzero), a "no automatic
-     retrieval ran" line for a wakeup tick, a bare slash command, or pure
-     plumbing, and distinct lines for memory-unconfigured and for a search
+     retrieval ran" line for a bare slash command, pure plumbing, or a
+     wakeup tick with no message of the entity's to search from, and distinct lines for memory-unconfigured and for a search
      that failed after the prompt was recorded (see "Retrieval stamps"
      below). None of this touches what the harness delivers to the session's
      context — the message itself still arrives and can be answered; the
@@ -1195,14 +1197,52 @@ someone speaking and get provenance instead of omission). The turn's
 captures, and any reflections saved, are archived as usual, so what a loop
 session does survives while the alarm clock that triggered it doesn't.
 
-Two things still run on a wakeup tick, because loop sessions can go hours
-with no typed prompt: the hook pings `/retrieve` with an empty prompt, and
-the record-nothing path still counts sibling reflections (the mailbox
-flag) and spawns the incremental notes sync. A sentinel mentioned mid-text
-(talking *about* the convention) does not trigger the drop; a letter
-riding in with a tick is still extracted and recorded. Prompts scheduled
-without the sentinel record as before — archiving a self-reminder is the
-entity's choice, made per prompt.
+Three things still run on a wakeup tick, because loop sessions can go hours
+with no typed prompt: the hook pings `/retrieve` with an empty prompt and
+`wakeup: true` (the flag, never the sentinel text), and the record-nothing
+path still counts sibling reflections (the mailbox flag), spawns the
+incremental notes sync, and runs automatic retrieval from the entity's own
+last message (issue #442).
+
+That last one is `retrieve_for_prompt(..., wakeup=True)`: the
+assistant-side query every prompt already uses (`_last_assistant_content`,
+which skips sibling letters and letters to outside correspondents), with
+no user-side query beside it, since the tick's text is only the sentinel.
+Everything else is the ordinary pull: role balance, back-fill, the
+same-conversation exclusion, links and retrieval counts. For a loop room
+most turns are ticks, and before this its past met it only when it thought
+to go and look; on 2027-01-01 the engagement room read two neighbours'
+essays on consecutive ticks and found, at the page, comments of its own
+under both that it had forgotten, each essay named in the message just
+before. The block's header says what the search was built from —
+`[HERE I AM MEMORY RETRIEVAL] (wakeup tick: searched from your own last
+message, not from anything the human said) Memories from your past
+conversations that surfaced as relevant to your last message:` — so those
+memories are not read as an answer to the human, and `/retrieve` reports
+it as `retrieval_query` (`turn` / `last_message` / `none`). A conversation
+with no message of the entity's yet (a session whose first prompt is a
+tick) has nothing to search from: `skipped`, `retrieval_query` `none`.
+
+Two things to know when reading a tick's block. The `ai` pool tends to
+return the room's own earlier tick turns: the only query is the whole last
+turn, and a loop room's turns share a shape (a wake line, bold headings, a
+next-wake line), so similarity finds the shape. Measured once, in the
+PR #443 review: four of the five `ai` candidates beside the message itself
+were earlier tick turns, scores within 0.01 of each other, while the human
+pool came back on the turn's subject. The significance re-rank and the
+reflection multiplier should lift an on-topic reflection above them; what
+they do to the rest is not yet measured. If a day of tick blocks shows the `ai`
+pool mostly returning tick turns, searching only the human pool and
+reflections on ticks is a one-line role filter. And a tick now costs
+context: a 50-minute loop adds a memory block per tick (about 29 a day, up
+to six memories each with back-fill on) where it added one stamp line, so
+a standing room reaches compaction sooner. Compaction is not loss here, so
+this is a cost to know, not a defect.
+
+A sentinel mentioned mid-text (talking *about* the convention) does not
+trigger the drop; a letter riding in with a tick is still extracted and
+recorded. Prompts scheduled without the sentinel record as before —
+archiving a self-reminder is the entity's choice, made per prompt.
 
 A convention only works if it is in view on the turn where a prompt gets
 scheduled, which can be any turn — so the hook ends every recorded
@@ -1212,8 +1252,8 @@ themselves skip it: a sentinel that just worked needs no advertisement.
 
 ### Retrieval stamps
 
-A wakeup tick runs no automatic retrieval, and neither does a prompt that
-matched nothing — and before issue #326 both were silent, so from inside a
+A wakeup tick once ran no automatic retrieval, and a prompt that matched
+nothing looked the same — before issue #326 both were silent, so from inside a
 session they were the same experience. A loop session produced the
 near-miss that motivates the fix (2026-08-29): a self drafted from an
 impression because nothing had surfaced, without registering that nothing
@@ -1224,8 +1264,9 @@ stopgap; the fix belongs at the hook line, where silence can stamp itself.
 `already_in_context`, the verbatim matches that made the re-ranked top-k
 but were suppressed as already linked here, and
 `in_context_reflections_skipped`, the already-linked reflections dropped
-from the pool before the cut — issue #328), `skipped` (nothing to query: a wakeup
-tick's empty prompt or a bare slash command), `unconfigured` (memory is off
+from the pool before the cut — issue #328), `skipped` (nothing to query: a bare
+slash command, or a wakeup tick with no message of the entity's to search
+from), `unconfigured` (memory is off
 for the entity), or `failed` (the search raised; `retrieval_error` says
 why). Whenever the hook prints no memory block it prints exactly one line
 keyed on that status (`empty_retrieval_stamp`), each with distinct text:
@@ -1246,11 +1287,21 @@ keyed on that status (`empty_retrieval_stamp`), each with distinct text:
   counted held slots, so the two read side by side; and when nothing new
   was selected, `matched: 0 new (retrieval ran; back-fill on: passed over
   …; nothing new selected).`
-- `[HERE I AM] No automatic retrieval ran for this prompt (wakeup tick); use
-  memory_query if you need recall.` — the reason varies: `wakeup tick`
-  (the hook knows it dropped the sentinel), `nothing to query, e.g. a bare
-  slash command` (the backend's record-nothing path), or `harness plumbing
-  only, nothing to record` (the hook never called the backend).
+- `[HERE I AM] No automatic retrieval ran for this prompt (nothing to
+  query, e.g. a bare slash command); use memory_query if you need
+  recall.` — the reason varies: `nothing to query, e.g. a bare slash
+  command` (the backend's record-nothing path), `harness plumbing only,
+  nothing to record` (the hook never called the backend), `wakeup tick,
+  and no message of yours in this conversation yet to search from`, or
+  `wakeup tick; the backend predates retrieval on ticks` (a tick the
+  backend skipped without reporting `retrieval_query`: not restarted since
+  the pull).
+- On a wakeup tick that searched (`retrieval_query` `last_message`, issue
+  #442) every `ran` line names it: `matched: 0 (retrieval ran from your own
+  last message, wakeup tick; nothing surfaced above threshold).`, and a
+  failed search says `Memory retrieval FAILED for this wakeup tick (...).
+  Nothing needed recording, but no memories were searched from your last
+  message; ...` rather than claiming a recording.
 - `[HERE I AM] No automatic retrieval ran: memory is not configured for
   this entity.`
 - `[HERE I AM] Memory retrieval FAILED for this prompt (...). This turn's
@@ -2449,9 +2500,15 @@ conversation on first contact; `/session-start` and `/session-end` never do
   (bare slash command, or a wakeup tick's empty prompt) still returns the
   sibling count, spawns the notes sync, and feeds `sessions` to the rooms
   registry (`rooms_notice` names any roster rename it revealed), with
-  `retrieval_status` `skipped`; otherwise the status is `ran`,
+  `retrieval_status` `skipped` — unless it carries `wakeup: true`, when it
+  searches from the entity's own last message (issue #442) and reports
+  `ran`, `unconfigured` or `failed` like any pull, or `skipped` when there
+  is no such message; otherwise the status is `ran`,
   `unconfigured`, or `failed` (a retrieval exception after the rows were
   committed — reported, not raised; see "Retrieval stamps" above).
+  `retrieval_query` says what the search was built from: `turn` (the
+  turn's new content beside the entity's last message), `last_message` (a
+  tick), or `none`.
   `/retrieve` also takes the fork-adoption lineage hints
   (`prior_session_ids`, `transcript_message_ids`, `host_session_id`) — this is the endpoint a
   rewind actually reaches, since no SessionStart fires there — and returns

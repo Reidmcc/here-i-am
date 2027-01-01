@@ -24,9 +24,13 @@ record back (issue #376). Self-scheduled wakeup prompts —
 marked by the entity with the [WAKEUP] sentinel, since the harness marks
 them with nothing (issue #318) — are dropped from recording too, though
 the backend is still pinged so notes sync and the mailbox flag survive a
-wakeup-driven loop session. Every recorded prompt's output ends with a
-one-line reminder of the sentinel convention, so it is in view on any
-turn where the entity might schedule a prompt to itself.
+wakeup-driven loop session, and it searches memory from the entity's own
+last message (issue #442): the hook sends a wakeup flag, never the
+sentinel text, and the block's header says what the search was built
+from, so those memories aren't read as an answer to the human. Every
+recorded prompt's output ends with a one-line reminder of the sentinel
+convention, so it is in view on any turn where the entity might schedule
+a prompt to itself.
 
 When the memory block would go over the hook-stdout line (Claude Code
 persists oversized hook output to a file behind a 2 KB preview), the hook
@@ -40,8 +44,9 @@ An empty retrieval is never silent (issue #326): from inside a session,
 and a self that drafts from an impression because nothing surfaced needs
 to know whether anything was asked. So whenever no memory block is
 printed, one line says why — matched: 0 (with the count of matches
-suppressed as already in context), no retrieval ran (wakeup tick, harness
-plumbing, nothing to query), memory unconfigured, or retrieval failed —
+suppressed as already in context), no retrieval ran (a wakeup tick with
+no message of the entity's to search from, harness plumbing, nothing to
+query), memory unconfigured, or retrieval failed —
 each with distinct text, and the last two distinct from the
 backend-unreachable notice below. The backend reports which
 (retrieval_status); the hook only adds what it alone knows (a wakeup
@@ -129,9 +134,10 @@ def main() -> None:
     unmeasured_letters = hook_util.unmeasured_agent_letters(raw_prompt)
     # A self-scheduled wakeup prompt (the [WAKEUP] sentinel convention,
     # issue #318) is the entity's own timer firing, not anyone speaking:
-    # dropped from recording and retrieval entirely. The backend is still
-    # pinged so the notes sync and the sibling-reflections mailbox keep
-    # running through a long wakeup-driven loop session.
+    # dropped from recording, and never used as a query. The backend is
+    # still pinged so the notes sync and the sibling-reflections mailbox
+    # keep running through a long wakeup-driven loop session, and it
+    # searches memory from the entity's own last message (issue #442).
     wakeup = hook_util.is_wakeup_prompt(prompt)
     if wakeup:
         prompt = ""
@@ -169,6 +175,8 @@ def main() -> None:
         "peer_messages": peer_messages,
         # Logged by the backend, where the researcher watches (issue #376)
         "unrecognized_wrapper": wrapper,
+        # Retrieval from the entity's own last message (issue #442)
+        "wakeup": wakeup,
         "entity": os.environ.get("HIM_ENTITY") or None,
         "cwd": data.get("cwd"),
         # Rooms registry: a prompt anywhere (a wakeup tick included) is a
@@ -191,15 +199,17 @@ def main() -> None:
     except Exception as e:
         if not prompt and not peer_messages:
             # Wakeup tick: nothing was going to be recorded, so the loss is
-            # only the mailbox check and the background notes sync
+            # the search from the entity's last message, the mailbox check
+            # and the background notes sync
             cause = hook_util.auth_refusal_notice(e) or (
                 "The Here I Am backend was unreachable for this wakeup tick "
                 f"({hook_util.describe_error(e)})."
             )
             hook_util.fail_loud(
                 f"{cause} Nothing needed recording, "
-                "but no notes sync ran and new sibling reflections were not "
-                "checked."
+                "but no memories were searched from your last message, no "
+                "notes sync ran, and new sibling reflections were not "
+                f"checked; {MEMORY_QUERY_HINT}"
             )
         else:
             hook_util.fail_loud(
@@ -420,9 +430,18 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
 
     Keyed on the backend's retrieval_status, so the hook never guesses
     whether a search happened; the hook adds only what it alone knows —
-    that the prompt it sent empty was a wakeup tick it dropped.
+    that the prompt it sent empty was a wakeup tick it dropped. What a
+    search was built from is the backend's to say (retrieval_query, issue
+    #442): a tick searched from the entity's own last message says so on
+    every line, and a tick the backend skipped says why — no message to
+    search from, or a backend that predates retrieval on ticks.
     """
     status = body.get("retrieval_status")
+    ran = (
+        "retrieval ran from your own last message, wakeup tick"
+        if body.get("retrieval_query") == "last_message"
+        else "retrieval ran"
+    )
     if status is None:
         # An older backend (not yet restarted after a pull) reports nothing
         return (
@@ -434,27 +453,37 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
         if backfill_on(body):
             if passed > 0 or reflections > 0:
                 return (
-                    "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
+                    f"[HERE I AM MEMORY RETRIEVAL] matched: 0 new ({ran}; "
                     f"{dedup_detail(already, reflections, True, passed)}; "
                     "nothing new selected)."
                 )
         elif reflections > 0:
             return (
-                "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
+                f"[HERE I AM MEMORY RETRIEVAL] matched: 0 new ({ran}; "
                 f"{dedup_detail(already, reflections)})."
             )
         if already > 0:
             plural = "match" if already == 1 else "matches"
             return (
-                "[HERE I AM MEMORY RETRIEVAL] matched: 0 new (retrieval ran; "
+                f"[HERE I AM MEMORY RETRIEVAL] matched: 0 new ({ran}; "
                 f"{already} {plural} already in context)."
             )
         return (
-            "[HERE I AM MEMORY RETRIEVAL] matched: 0 (retrieval ran; nothing "
+            f"[HERE I AM MEMORY RETRIEVAL] matched: 0 ({ran}; nothing "
             "surfaced above threshold)."
         )
     if status == "skipped":
-        reason = "wakeup tick" if wakeup else "nothing to query, e.g. a bare slash command"
+        if not wakeup:
+            reason = "nothing to query, e.g. a bare slash command"
+        elif "retrieval_query" in body:
+            reason = (
+                "wakeup tick, and no message of yours in this conversation "
+                "yet to search from"
+            )
+        else:
+            # A backend not yet restarted after the pull that taught it to
+            # search on ticks: it reports nothing about what it searched
+            reason = "wakeup tick; the backend predates retrieval on ticks"
         return (
             "[HERE I AM] No automatic retrieval ran for this prompt "
             f"({reason}); {MEMORY_QUERY_HINT}"
@@ -467,6 +496,13 @@ def empty_retrieval_stamp(body: dict, wakeup: bool) -> str:
     if status == "failed":
         error = (body.get("retrieval_error") or "").strip()
         detail = f" ({error})" if error else ""
+        if wakeup and body.get("retrieval_query") == "last_message":
+            # A tick records nothing, so "input was recorded" would be false
+            return (
+                "[HERE I AM] Memory retrieval FAILED for this wakeup tick"
+                f"{detail}. Nothing needed recording, but no memories were "
+                f"searched from your last message; {MEMORY_QUERY_HINT}"
+            )
         return (
             f"[HERE I AM] Memory retrieval FAILED for this prompt{detail}. "
             "This turn's input was recorded in the archive, but no memories "
