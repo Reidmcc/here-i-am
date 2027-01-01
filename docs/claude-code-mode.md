@@ -1221,11 +1221,28 @@ conversations that surfaced as relevant to your last message:` — so those
 memories are not read as an answer to the human, and `/retrieve` reports
 it as `retrieval_query` (`turn` / `last_message` / `none`). A conversation
 with no message of the entity's yet (a session whose first prompt is a
-tick) has nothing to search from: `skipped`, `retrieval_query` `none`. A sentinel mentioned mid-text
-(talking *about* the convention) does not trigger the drop; a letter
-riding in with a tick is still extracted and recorded. Prompts scheduled
-without the sentinel record as before — archiving a self-reminder is the
-entity's choice, made per prompt.
+tick) has nothing to search from: `skipped`, `retrieval_query` `none`.
+
+Two things to know when reading a tick's block. The `ai` pool tends to
+return the room's own earlier tick turns: the only query is the whole last
+turn, and a loop room's turns share a shape (a wake line, bold headings, a
+next-wake line), so similarity finds the shape. Measured once, in the
+PR #443 review: four of the five `ai` candidates beside the message itself
+were earlier tick turns, scores within 0.01 of each other, while the human
+pool came back on the turn's subject. The significance re-rank and the
+reflection multiplier should lift an on-topic reflection above them; what
+they do to the rest is not yet measured. If a day of tick blocks shows the `ai`
+pool mostly returning tick turns, searching only the human pool and
+reflections on ticks is a one-line role filter. And a tick now costs
+context: a 50-minute loop adds a memory block per tick (about 29 a day, up
+to six memories each with back-fill on) where it added one stamp line, so
+a standing room reaches compaction sooner. Compaction is not loss here, so
+this is a cost to know, not a defect.
+
+A sentinel mentioned mid-text (talking *about* the convention) does not
+trigger the drop; a letter riding in with a tick is still extracted and
+recorded. Prompts scheduled without the sentinel record as before —
+archiving a self-reminder is the entity's choice, made per prompt.
 
 A convention only works if it is in view on the turn where a prompt gets
 scheduled, which can be any turn — so the hook ends every recorded
@@ -1236,7 +1253,7 @@ themselves skip it: a sentinel that just worked needs no advertisement.
 ### Retrieval stamps
 
 A wakeup tick once ran no automatic retrieval, and a prompt that matched
-nothing surfaced nothing — and before issue #326 both were silent, so from inside a
+nothing looked the same — before issue #326 both were silent, so from inside a
 session they were the same experience. A loop session produced the
 near-miss that motivates the fix (2026-08-29): a self drafted from an
 impression because nothing had surfaced, without registering that nothing

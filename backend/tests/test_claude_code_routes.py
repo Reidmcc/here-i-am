@@ -2988,6 +2988,10 @@ class TestWakeupRetrieval:
                 (c.kwargs["role_filter"], c.kwargs["query"])
                 for c in mock_memory.search_memories.await_args_list
             )
+            self.excluded = {
+                c.kwargs.get("exclude_conversation_id")
+                for c in mock_memory.search_memories.await_args_list
+            }
             retrieved = [
                 call.args[0] for call in mock_memory.update_retrieval_count.await_args_list
             ]
@@ -3012,6 +3016,8 @@ class TestWakeupRetrieval:
             ("ai", "Next I'll read Sol's essay."),
             ("human", "Next I'll read Sol's essay."),
         ]
+        # The same-conversation exclusion holds on a tick as on any pull
+        assert self.excluded == {conversation_id}
         assert body["retrieval_status"] == "ran"
         assert body["retrieval_query"] == "last_message"
         assert body["memories_retrieved"] == 6
