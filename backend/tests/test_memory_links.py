@@ -558,7 +558,7 @@ class TestSurfaces:
             f"--- Memory {c['wrong'].id[:8]} (You said"
         ) in text
         wrong_block = text.split(f"--- Memory {c['wrong'].id[:8]} ")[1]
-        assert wrong_block.split("\n")[1] == f"[later corrected or outdated → see reflection {r} (2026-{c['reflection'].created_at:%m-%d})]"
+        assert wrong_block.split("\n")[1] == f"[later corrected or outdated → see reflection {r} ({c['reflection'].created_at:%Y-%m-%d})]"
         assert wrong_block.split("\n")[2] == "Both ancestor lines."
         page_block = text.split(f"--- Memory {c['page'].id[:8]} ")[1]
         assert page_block.split("\n")[1] == f"[cited by reflection {r}]"
